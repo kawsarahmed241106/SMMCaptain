@@ -104,7 +104,7 @@ alter table public.orders drop constraint if exists orders_status_check;
 alter table public.orders drop constraint if exists orders_status_workflow_check;
 update public.orders set status = 'pending' where status = 'new';
 alter table public.orders add constraint orders_status_workflow_check
-  check (status in ('pending', 'processing', 'completed', 'cancelled'));
+  check (status in ('pending', 'processing', 'partial', 'completed', 'cancelled'));
 
 alter table public.orders drop column if exists email_status;
 alter table public.orders alter column customer_email drop not null;
@@ -143,6 +143,19 @@ revoke all on public.order_daily_counters from anon, authenticated;
 
 -- Send a minimal order event to Make after the order transaction commits.
 -- Store the Make custom webhook URL in Supabase Vault as make_order_webhook_url.
+create or replace function public.offline_order_notification_enabled(p_details jsonb, p_event text)
+returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+  select case
+    when coalesce(p_details->>'source', '') <> 'admin_offline' then true
+    when p_details ? 'offlineNotificationEvents' then coalesce((p_details->'offlineNotificationEvents') ? p_event, false)
+    else true
+  end;
+$$;
+
 create or replace function public.notify_make_new_order()
 returns trigger
 language plpgsql
@@ -154,7 +167,15 @@ declare
   customer_digits text;
   customer_phone_digits text;
   author_phone_digits text;
+  send_customer_message boolean;
+  send_author_message boolean;
 begin
+  send_customer_message := public.offline_order_notification_enabled(new.details, 'new_order_customer');
+  send_author_message := public.offline_order_notification_enabled(new.details, 'new_order_author');
+  if not send_customer_message and not send_author_message then
+    return new;
+  end if;
+
   select secret.decrypted_secret
     into make_webhook_url
     from vault.decrypted_secrets as secret
@@ -181,22 +202,29 @@ begin
     when customer_digits like '0%' then '880' || pg_catalog.substr(customer_digits, 2)
     else '880' || customer_digits
   end;
-
-  perform net.http_post(
-    url := make_webhook_url,
-    body := pg_catalog.jsonb_build_object(
-      'event', 'new_order',
-      'event_id', new.id,
-      'order_id', new.order_number,
-      'customer_phone', customer_phone_digits,
-      'author_phone', author_phone_digits,
-      'customer_message', E'✅ আপনার অর্ডার সফলভাবে সাবমিট হয়েছে।\n\n🆔 Order ID: ' || new.order_number || E'\n\n📦 অর্ডারের আপডেট দেখতে ভিজিট করুন:\nhttps://smmcaptain.xyz/track\n\nকোনো কিছু জানার থাকলে বা অন্য কোনো বিষয়ে সাহায্য লাগলে জানাবেন। 😊\n\nধন্যবাদ ❤️',
-      'author_message', E'Congrats, New Order Submitted\nOrder ID: ' || new.order_number || E'\nhttps://smmcaptain.xyz/admin/orders.html',
-      'track_url', 'https://smmcaptain.xyz/track'
-    ),
-    headers := pg_catalog.jsonb_build_object('Content-Type', 'application/json'),
-    timeout_milliseconds := 5000
-  );
+  if send_customer_message or send_author_message then
+    perform net.http_post(
+      url := make_webhook_url,
+      body := pg_catalog.jsonb_build_object(
+        'event', 'new_order',
+        'event_id', new.id,
+        'order_id', new.order_number,
+        'customer_phone', customer_phone_digits,
+        'author_phone', author_phone_digits,
+        'send_customer_message', send_customer_message,
+        'send_author_message', send_author_message,
+        'customer_message', case when send_customer_message then
+          E'✅ আপনার অর্ডার সফলভাবে সাবমিট হয়েছে!\n\n🆔 Order ID: ' || new.order_number ||
+          case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n🔗 Target Link: ' || (new.details->>'postLink') else '' end ||
+          E'\n\n📦 অর্ডারের লাইভ আপডেট দেখতে ভিজিট করুন:\nhttps://smmcaptain.xyz/track\n\nকোনো কিছু জানার থাকলে বা অন্য কোনো সহযোগিতার জন্য মেসেজ দিন।\n\nধন্যবাদ ❤️'
+          else null end,
+        'author_message', case when send_author_message then E'Congrats, New Order Submitted\nOrder ID: ' || new.order_number || E'\nhttps://smmcaptain.xyz/admin/orders.html' else null end,
+        'track_url', 'https://smmcaptain.xyz/track'
+      ),
+      headers := pg_catalog.jsonb_build_object('Content-Type', 'application/json'),
+      timeout_milliseconds := 5000
+    );
+  end if;
 
   return new;
 exception when others then
@@ -232,7 +260,7 @@ alter table public.orders drop constraint if exists orders_status_check;
 alter table public.orders drop constraint if exists orders_status_workflow_check;
 update public.orders set status = 'pending' where status = 'new';
 alter table public.orders add constraint orders_status_workflow_check
-  check (status in ('pending', 'processing', 'completed', 'cancelled'));
+  check (status in ('pending', 'processing', 'partial', 'completed', 'cancelled'));
 
 grant update (status) on public.orders to authenticated;
 grant delete on public.orders to authenticated;
@@ -489,7 +517,7 @@ create index if not exists orders_processing_completion_idx
 create table if not exists public.order_notification_queue (
   id bigint generated by default as identity primary key,
   order_id uuid not null references public.orders(id) on delete cascade,
-  event_type text not null check (event_type in ('processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled')),
+  event_type text not null check (event_type in ('processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled', 'admin_order_update')),
   message text not null,
   queued_at timestamptz not null default clock_timestamp(),
   next_attempt_at timestamptz not null default clock_timestamp(),
@@ -501,11 +529,24 @@ create table if not exists public.order_notification_queue (
   unique (order_id, event_type)
 );
 
-alter table public.order_notification_queue
-  drop constraint if exists order_notification_queue_event_type_check;
+do $$
+declare
+  check_name text;
+begin
+  for check_name in
+    select conname
+      from pg_catalog.pg_constraint
+     where conrelid = 'public.order_notification_queue'::regclass
+       and contype = 'c'
+       and pg_catalog.pg_get_constraintdef(oid) ilike '%event_type%'
+  loop
+    execute pg_catalog.format('alter table public.order_notification_queue drop constraint %I', check_name);
+  end loop;
+end;
+$$;
 alter table public.order_notification_queue
   add constraint order_notification_queue_event_type_check
-  check (event_type in ('processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled'));
+  check (event_type in ('processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled', 'admin_order_update'));
 
 alter table public.order_notification_queue enable row level security;
 revoke all on public.order_notification_queue from public, anon, authenticated;
@@ -536,7 +577,8 @@ as $$
 declare
   duration_days integer;
 begin
-  if new.status = 'processing' and old.status is distinct from new.status then
+  if new.status = 'processing' and old.status is distinct from new.status
+     and public.offline_order_notification_enabled(new.details, 'processing_started') then
     if coalesce(new.details->>'days', '') !~ '^[0-9]{1,3}$' then
       raise exception 'Cannot start processing: this order has no valid duration.' using errcode = '22023';
     end if;
@@ -549,7 +591,11 @@ begin
     new.completion_at := new.processing_started_at + duration_days * interval '1 day';
     new.expiry_reminder_sent_at := null;
     new.completed_at := null;
-  elsif new.status = 'completed' and old.status is distinct from new.status then
+  elsif new.status = 'partial' and old.status is distinct from new.status then
+    new.completion_at := null;
+    new.completed_at := null;
+  elsif new.status = 'completed' and old.status is distinct from new.status
+        and public.offline_order_notification_enabled(new.details, 'order_completed') then
     new.completed_at := coalesce(new.completed_at, clock_timestamp());
   end if;
   return new;
@@ -561,6 +607,8 @@ create trigger orders_start_duration_timer
   before update of status on public.orders
   for each row execute function public.start_campaign_order_timer();
 
+update public.orders set completion_at = null, completed_at = null where status = 'partial';
+
 create or replace function public.enqueue_order_lifecycle_notification()
 returns trigger
 language plpgsql
@@ -568,20 +616,28 @@ security definer
 set search_path = ''
 as $$
 begin
-  if new.status = 'processing' and old.status is distinct from new.status then
+  if new.status = 'processing' and old.status is distinct from new.status
+     and public.offline_order_notification_enabled(new.details, 'processing_started') then
     insert into public.order_notification_queue (order_id, event_type, message)
-    values (new.id, 'processing_started', 'আপনার Boost / Ad Run-এর কাজ শুরু হয়ে গেছে। সর্বোচ্চ ১–২ ঘণ্টার মধ্যে ক্যাম্পেইন অ্যাক্টিভ হয়ে যাবে। অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।' || E'\n\n' ||
+    values (new.id, 'processing_started', 'আপনার Boost / Ad Run-এর কাজ শুরু হয়ে গেছে। সর্বোচ্চ ১–২ ঘণ্টার মধ্যে ক্যাম্পেইন অ্যাক্টিভ হয়ে যাবে। অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।' ||
+      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (new.details->>'postLink') else '' end || E'\n\n' ||
       '🎬 বুস্টের রেজাল্ট কীভাবে দেখবেন বুঝতে না পারলে নিচের ভিডিওটি দেখুন:' || E'\n' ||
       'https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||
       'কোনো কিছু জানার থাকলে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করবেন। 😊')
     on conflict (order_id, event_type) do nothing;
-  elsif new.status = 'completed' and old.status is distinct from new.status then
+  elsif new.status = 'completed' and old.status is distinct from new.status
+        and public.offline_order_notification_enabled(new.details, 'order_completed') then
     insert into public.order_notification_queue (order_id, event_type, message)
-    values (new.id, 'order_completed', E'✅ আপনার অর্ডারটি ইতিমধ্যে সফলভাবে সম্পন্ন হয়েছে।\n\n🆔 Order ID: ' || new.order_number || E'\n\n🎬 বুস্টের রেজাল্ট নিজেই দেখতে ভিডিওটি দেখুন:\nhttps://youtu.be/uJWi-3a5Iss\n\n🚀 আবার বুস্ট করতে এখনই ভিজিট করুন:\nhttps://smmcaptain.xyz/\n\nআমাদের সার্ভিস নেওয়ার জন্য ধন্যবাদ। ❤️')
+    values (new.id, 'order_completed', E'✅ আপনার অর্ডারটি ইতিমধ্যে সফলভাবে সম্পন্ন হয়েছে।' ||
+      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (new.details->>'postLink') else '' end ||
+      E'\n🆔 Order ID: ' || new.order_number || E'\n\n🚀 আবার বুস্ট করতে এখনই ভিজিট করুন:\nhttps://smmcaptain.xyz/\n\n🎬 বুস্টের রেজাল্ট নিজেই দেখতে ভিডিওটি দেখুন:\nhttps://youtu.be/uJWi-3a5Iss\n\nআমাদের সার্ভিস নেওয়ার জন্য ধন্যবাদ। ❤️')
     on conflict (order_id, event_type) do nothing;
-  elsif new.status = 'cancelled' and old.status is distinct from new.status then
+  elsif new.status = 'cancelled' and old.status is distinct from new.status
+        and public.offline_order_notification_enabled(new.details, 'order_cancelled') then
     insert into public.order_notification_queue (order_id, event_type, message)
-    values (new.id, 'order_cancelled', E'❌ আপনার অর্ডারটি ক্যানসেল করা হয়েছে।\n\n🆔 Order ID: ' || new.order_number || E'\n\n📦 ক্যানসেলের কারণ বা বিস্তারিত আপডেট জানতে অর্ডারটি ট্র্যাক করুন:\nhttps://smmcaptain.xyz/track\n\n🎬 বুস্টের রেজাল্ট দেখতে ভিডিওটি দেখুন:\nhttps://youtu.be/uJWi-3a5Iss\n\n🚀 আবার বুস্ট করতে অর্ডার করুন:\nhttps://smmcaptain.xyz/\n\nকোনো কিছু জানতে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করুন।\n\nধন্যবাদ ❤️')
+    values (new.id, 'order_cancelled', E'❌ আপনার অর্ডারটি ক্যানসেল করা হয়েছে।' ||
+      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (new.details->>'postLink') else '' end ||
+      E'\n\n🆔 Order ID: ' || new.order_number || E'\n\n📦 ক্যানসেলের কারণ বা বিস্তারিত আপডেট জানতে অর্ডারটি ট্র্যাক করুন:\nhttps://smmcaptain.xyz/track\n\n🎬 বুস্টের রেজাল্ট দেখতে ভিডিওটি দেখুন:\nhttps://youtu.be/uJWi-3a5Iss\n\n🚀 আবার বুস্ট করতে অর্ডার করুন:\nhttps://smmcaptain.xyz/\n\nকোনো কিছু জানতে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করুন।\n\nধন্যবাদ ❤️')
     on conflict (order_id, event_type) do nothing;
   end if;
   return new;
@@ -608,35 +664,32 @@ declare
   v_request_id bigint;
   dispatch_body jsonb;
 begin
-  -- One-day campaigns get a six-hour notice. Longer campaigns get a 24-hour notice.
+  -- Send the expiry reminder six hours before campaign completion.
   for order_row in
     select o.id, o.details
       from public.orders as o
      where o.status = 'processing'
        and o.completion_at > clock_timestamp()
        and o.expiry_reminder_sent_at is null
-       and o.completion_at <= clock_timestamp() + case
-         when (o.details->>'days') = '1' then interval '6 hours'
-         else interval '24 hours'
-       end
+       and o.completion_at <= clock_timestamp() + interval '6 hours'
      order by o.completion_at
      limit 100
      for update of o skip locked
   loop
-    insert into public.order_notification_queue (order_id, event_type, message)
-    values (
-      order_row.id,
-      'expiry_reminder',
-      case when (order_row.details->>'days') = '1'
-        then 'আপনার Boost / Ad Campaign আগামী ৬ ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।'
-        else 'আপনার Boost / Ad Campaign আগামী ২৪ ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।'
-      end || E'\n\n' ||
-      'বুস্টের সময় বা বাজেট বাড়াতে চাইলে আমাদের জানাবেন অথবা ওয়েবসাইট থেকে আবার অর্ডার করতে পারেন।' || E'\n' ||
-      '🔗 https://smmcaptain.xyz/' || E'\n\n' ||
-      '🎬 বুস্টের রেজাল্ট দেখার ভিডিও: https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||
-      'কোনো কিছু জানার থাকলে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করবেন। 😊'
-    )
-    on conflict (order_id, event_type) do nothing;
+    if public.offline_order_notification_enabled(order_row.details, 'expiry_reminder') then
+      insert into public.order_notification_queue (order_id, event_type, message)
+      values (
+        order_row.id,
+        'expiry_reminder',
+        'আপনার Boost / Ad Campaign আগামী ৬ ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।' ||
+        case when nullif(pg_catalog.btrim(order_row.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (order_row.details->>'postLink') else '' end || E'\n\n' ||
+        'বুস্টের সময় বা বাজেট বাড়াতে চাইলে আমাদের জানাবেন অথবা ওয়েবসাইট থেকে আবার অর্ডার করতে পারেন।' || E'\n' ||
+        '🔗 https://smmcaptain.xyz/' || E'\n\n' ||
+        '🎬 বুস্টের রেজাল্ট দেখার ভিডিও: https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||
+        'কোনো কিছু জানার থাকলে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করবেন। 😊'
+      )
+      on conflict (order_id, event_type) do nothing;
+    end if;
 
     update public.orders
        set expiry_reminder_sent_at = clock_timestamp()
@@ -690,7 +743,7 @@ begin
   end if;
 
   for notification_row in
-    select q.id, q.order_id, q.event_type, q.message, q.attempt_count,
+    select q.id, q.order_id, q.event_type, q.message, q.attempt_count, q.queued_at,
            o.order_number, o.customer_phone, o.completion_at
       from public.order_notification_queue as q
       join public.orders as o on o.id = q.order_id
@@ -712,7 +765,7 @@ begin
 
     dispatch_body := pg_catalog.jsonb_build_object(
       'event', notification_row.event_type,
-      'event_id', notification_row.order_id::text || ':' || notification_row.event_type,
+      'event_id', notification_row.order_id::text || ':' || notification_row.event_type || ':' || pg_catalog.to_char(notification_row.queued_at, 'YYYYMMDDHH24MISSUS'),
       'order_id', notification_row.order_number,
       'customer_phone', customer_phone_digits,
       'message', notification_row.message,
@@ -817,19 +870,122 @@ end;
 $$;
 
 
--- SECTION 5: Admin-created offline orders
+-- SECTION 5: Admin edits to existing orders
+drop function if exists public.admin_update_order(uuid, text, text, jsonb);
+drop function if exists public.admin_update_order(uuid, text, text, jsonb, text);
+drop function if exists public.admin_update_order(uuid, text, text, jsonb, text, text);
+create or replace function public.admin_update_order(
+  p_order_id uuid,
+  p_customer_phone text,
+  p_ad_whatsapp text,
+  p_details jsonb,
+  p_customer_message text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  phone_input text := pg_catalog.btrim(coalesce(p_customer_phone, ''));
+  phone_digits text;
+  recipient_whatsapp text := pg_catalog.btrim(coalesce(p_ad_whatsapp, ''));
+  customer_message text := pg_catalog.btrim(coalesce(p_customer_message, ''));
+  updated_details jsonb := p_details;
+  order_row public.orders%rowtype;
+  duration_days integer;
+  daily_budget numeric;
+begin
+  if coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') <> 'site_admin' then
+    raise exception 'Site admin access is required.' using errcode = '42501';
+  end if;
+  if p_order_id is null or p_details is null or pg_catalog.jsonb_typeof(p_details) <> 'object' then
+    raise exception 'A valid order and campaign details object are required.' using errcode = '22023';
+  end if;
+  if pg_catalog.length(customer_message) < 1 or pg_catalog.length(customer_message) > 2000 then
+    raise exception 'Enter a customer message between 1 and 2000 characters.' using errcode = '22023';
+  end if;
+  phone_digits := pg_catalog.regexp_replace(phone_input, '[^0-9]', '', 'g');
+  if phone_input like '00%' then
+    phone_digits := pg_catalog.substr(phone_digits, 3);
+  elsif pg_catalog.left(phone_digits, 1) = '0' then
+    phone_digits := '880' || pg_catalog.substr(phone_digits, 2);
+  elsif pg_catalog.left(phone_digits, 3) <> '880' and pg_catalog.length(phone_digits) <= 10 then
+    phone_digits := '880' || phone_digits;
+  end if;
+  if phone_digits !~ '^[1-9][0-9]{7,14}$' then
+    raise exception 'Enter a valid customer WhatsApp number.' using errcode = '22023';
+  end if;
+  if pg_catalog.length(recipient_whatsapp) > 24 then
+    raise exception 'Ad recipient WhatsApp number is too long.' using errcode = '22023';
+  end if;
+  if updated_details ? 'days' then
+    if coalesce(updated_details->>'days', '') !~ '^[0-9]{1,3}$' then
+      raise exception 'Duration must be a whole number between 1 and 365 days.' using errcode = '22023';
+    end if;
+    duration_days := (updated_details->>'days')::integer;
+    if duration_days < 1 or duration_days > 365 then
+      raise exception 'Duration must be between 1 and 365 days.' using errcode = '22023';
+    end if;
+  end if;
+  if updated_details ? 'dailyBudgetUsd' then
+    if coalesce(updated_details->>'dailyBudgetUsd', '') !~ '^[0-9]+(\.[0-9]{1,2})?$' then
+      raise exception 'Enter a valid daily budget with up to two decimal places.' using errcode = '22023';
+    end if;
+    daily_budget := (updated_details->>'dailyBudgetUsd')::numeric;
+    if daily_budget < 2 or daily_budget > 1000 then
+      raise exception 'Daily boost budget must be between $2.00 and $1,000.00 USD.' using errcode = '22023';
+    end if;
+  end if;
+  if daily_budget is not null and duration_days is not null then
+    updated_details := pg_catalog.jsonb_set(updated_details, '{totalBudgetUsd}', pg_catalog.to_jsonb(daily_budget * duration_days), true);
+  end if;
+  update public.orders o
+     set customer_phone = '+' || phone_digits,
+         ad_whatsapp = recipient_whatsapp,
+         details = updated_details,
+         completion_at = case
+           when o.status = 'processing' and duration_days is not null and o.processing_started_at is not null
+             then o.processing_started_at + duration_days * interval '1 day'
+           else o.completion_at
+         end
+   where o.id = p_order_id
+   returning o.* into order_row;
+  if not found then raise exception 'Order not found.' using errcode = 'P0002'; end if;
+  insert into public.order_notification_queue (order_id, event_type, message)
+  values (order_row.id, 'admin_order_update', customer_message)
+  on conflict (order_id, event_type) do update
+    set message = excluded.message,
+        queued_at = clock_timestamp(),
+        next_attempt_at = clock_timestamp(),
+        attempt_count = 0,
+        request_id = null,
+        request_sent_at = null,
+        delivered_at = null,
+        last_error = null;
+  return pg_catalog.to_jsonb(order_row);
+end;
+$$;
+revoke all on function public.admin_update_order(uuid, text, text, jsonb, text) from public, anon;
+grant execute on function public.admin_update_order(uuid, text, text, jsonb, text) to authenticated;
+
+-- SECTION 6: Admin-created offline orders
 -- These orders share the regular dated order number sequence, start as Pending,
 -- and send the same Make order/status notifications as online orders.
 
 drop function if exists public.admin_create_offline_order(text, text, text, integer);
 drop function if exists public.admin_create_offline_order(text, text, text, integer, text);
+drop function if exists public.admin_create_offline_order(text, text, text, integer, numeric, text);
+drop function if exists public.admin_create_offline_order(text, text, text, integer, numeric, text, jsonb);
 
 create or replace function public.admin_create_offline_order(
   p_customer_phone text,
   p_customer_name text,
   p_order_description text,
   p_duration_days integer,
-  p_facebook_video_link text
+  p_daily_budget_usd numeric,
+  p_facebook_video_link text,
+  p_notification_events jsonb
 )
 returns jsonb
 language plpgsql
@@ -843,6 +999,7 @@ declare
   customer_name text := pg_catalog.btrim(coalesce(p_customer_name, ''));
   order_description text := pg_catalog.btrim(coalesce(p_order_description, ''));
   facebook_video_link text := pg_catalog.btrim(coalesce(p_facebook_video_link, ''));
+  daily_budget_usd numeric := p_daily_budget_usd;
   local_order_date date := (now() at time zone 'Asia/Dhaka')::date;
   sequence_number integer;
   generated_order_number text;
@@ -869,11 +1026,22 @@ begin
   if p_duration_days is null or p_duration_days < 1 or p_duration_days > 365 then
     raise exception 'Duration must be between 1 and 365 days.' using errcode = '22023';
   end if;
+  if daily_budget_usd is null or daily_budget_usd < 2 or daily_budget_usd > 1000
+     or daily_budget_usd <> pg_catalog.round(daily_budget_usd, 2) then
+    raise exception 'Daily boost budget must be between $2.00 and $1,000.00 USD, with up to two decimal places.' using errcode = '22023';
+  end if;
+  if p_notification_events is null or pg_catalog.jsonb_typeof(p_notification_events) <> 'array'
+     or exists (
+       select 1 from pg_catalog.jsonb_array_elements_text(p_notification_events) as selected(event_name)
+       where event_name is null or event_name not in ('new_order_customer', 'new_order_author', 'processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled')
+     ) then
+    raise exception 'Select valid automatic WhatsApp message types.' using errcode = '22023';
+  end if;
   if pg_catalog.length(customer_name) > 120 then
     raise exception 'Customer name is too long.' using errcode = '22023';
   end if;
-  if pg_catalog.length(facebook_video_link) > 2000
-     or (facebook_video_link <> '' and facebook_video_link !~* '^https://([a-z0-9-]+\.)*facebook\.com(/|$)|^https://fb\.watch(/|$)') then
+  if facebook_video_link = '' or pg_catalog.length(facebook_video_link) > 2000
+     or facebook_video_link !~* '^https://([a-z0-9-]+\.)*facebook\.com(/|$)|^https://fb\.watch(/|$)' then
     raise exception 'Enter a valid HTTPS Facebook video or fb.watch link.' using errcode = '22023';
   end if;
 
@@ -906,6 +1074,9 @@ begin
       'orderDescription', order_description,
       'postLink', nullif(facebook_video_link, ''),
       'days', p_duration_days,
+      'dailyBudgetUsd', daily_budget_usd,
+      'totalBudgetUsd', daily_budget_usd * p_duration_days,
+      'offlineNotificationEvents', p_notification_events,
       'paymentMethodLabel', 'Offline payment'
     ),
     'pending',
@@ -922,8 +1093,8 @@ begin
 end;
 $$;
 
-revoke all on function public.admin_create_offline_order(text, text, text, integer, text) from public, anon;
-grant execute on function public.admin_create_offline_order(text, text, text, integer, text) to authenticated;
+revoke all on function public.admin_create_offline_order(text, text, text, integer, numeric, text, jsonb) from public, anon;
+grant execute on function public.admin_create_offline_order(text, text, text, integer, numeric, text, jsonb) to authenticated;
 
 -- Send the same Make order-confirmation event for offline orders as online orders.
 drop trigger if exists orders_notify_make on public.orders;

@@ -27,7 +27,7 @@ Use the API URL, instance ID, and token shown in your Green API instance. Green 
 
 ### New order to customer
 
-Filter: `event` equals `new_order`.
+Filter: `event` equals `new_order` and `send_customer_message` equals `true`. Offline orders can disable this message in the admin form; online orders set the flag to true.
 
 ```json
 {
@@ -38,7 +38,7 @@ Filter: `event` equals `new_order`.
 
 ### New order to author
 
-Create a second route with the same `event = new_order` filter.
+Create a second route with `event = new_order` and `send_author_message` equals `true`. Offline orders can disable this message in the admin form; online orders set the flag to true.
 
 ```json
 {
@@ -60,7 +60,7 @@ Filter: `event` equals `processing_started`.
 
 ### Expiry reminder
 
-Filter: `event` equals `expiry_reminder`. A one-day order receives its reminder six hours before completion; other orders receive it 24 hours before completion. The payload's `message` already reflects the matching reminder text.
+Filter: `event` equals `expiry_reminder`. Every order receives its reminder six hours before completion. The payload's `message` already contains the target video link when the order has one.
 
 ```json
 {
@@ -92,6 +92,19 @@ Filter: `event` equals `order_cancelled`.
 ```
 
 The cancellation reason is also included in `cancellation_reason` for reference. The customer can see it on the public order tracking card.
+
+### Admin order update
+
+The admin order editor queues the custom message entered in **WhatsApp message to customer**. Add a route with the filter `event = admin_order_update`, then send this payload to Green API:
+
+```json
+{
+  "chatId": "{{customer_phone}}@c.us",
+  "message": "{{escapeJSON(message)}}"
+}
+```
+
+The event includes the order number as `order_id` and a unique `event_id` for each edit message.
 
 ## Important mapping notes
 

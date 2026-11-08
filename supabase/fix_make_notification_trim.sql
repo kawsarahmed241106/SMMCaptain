@@ -1,6 +1,19 @@
 -- Run this in Supabase Dashboard > SQL Editor to update the live Make
--- notification trigger after setup.sql was already applied. Phone values in
--- Make are international digits only (for example, 8801570284251), no '+'.
+-- notification trigger after setup.sql was already applied. This version keeps
+-- offline-order message selections and includes the target video link.
+
+create or replace function public.offline_order_notification_enabled(p_details jsonb, p_event text)
+returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+  select case
+    when coalesce(p_details->>'source', '') <> 'admin_offline' then true
+    when p_details ? 'offlineNotificationEvents' then coalesce((p_details->'offlineNotificationEvents') ? p_event, false)
+    else true
+  end;
+$$;
 
 create or replace function public.notify_make_new_order()
 returns trigger
@@ -13,7 +26,15 @@ declare
   customer_digits text;
   customer_phone_digits text;
   author_phone_digits text;
+  send_customer_message boolean;
+  send_author_message boolean;
 begin
+  send_customer_message := public.offline_order_notification_enabled(new.details, 'new_order_customer');
+  send_author_message := public.offline_order_notification_enabled(new.details, 'new_order_author');
+  if not send_customer_message and not send_author_message then
+    return new;
+  end if;
+
   select secret.decrypted_secret
     into make_webhook_url
     from vault.decrypted_secrets as secret
@@ -49,8 +70,14 @@ begin
       'order_id', new.order_number,
       'customer_phone', customer_phone_digits,
       'author_phone', author_phone_digits,
-      'customer_message', E'✅ আপনার অর্ডার সফলভাবে সাবমিট হয়েছে।\n\n🆔 Order ID: ' || new.order_number || E'\n\n📦 অর্ডারের আপডেট দেখতে ভিজিট করুন:\nhttps://smmcaptain.xyz/track\n\nকোনো কিছু জানার থাকলে বা অন্য কোনো বিষয়ে সাহায্য লাগলে জানাবেন। 😊\n\nধন্যবাদ ❤️',
-      'author_message', E'Congrats, New Order Submitted\nOrder ID: ' || new.order_number || E'\nhttps://smmcaptain.xyz/admin/orders.html',
+      'send_customer_message', send_customer_message,
+      'send_author_message', send_author_message,
+      'customer_message', case when send_customer_message then
+        E'✅ আপনার অর্ডার সফলভাবে সাবমিট হয়েছে!\n\n🆔 Order ID: ' || new.order_number ||
+        case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n🔗 Target Link: ' || (new.details->>'postLink') else '' end ||
+        E'\n\n📦 অর্ডারের লাইভ আপডেট দেখতে ভিজিট করুন:\nhttps://smmcaptain.xyz/track\n\nকোনো কিছু জানার থাকলে বা অন্য কোনো সহযোগিতার জন্য মেসেজ দিন।\n\nধন্যবাদ ❤️'
+        else null end,
+      'author_message', case when send_author_message then E'Congrats, New Order Submitted\nOrder ID: ' || new.order_number || E'\nhttps://smmcaptain.xyz/admin/orders.html' else null end,
       'track_url', 'https://smmcaptain.xyz/track'
     ),
     headers := pg_catalog.jsonb_build_object('Content-Type', 'application/json'),

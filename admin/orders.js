@@ -14,6 +14,11 @@
   const offlineForm = $('offlineOrderForm');
   const offlineError = $('offlineOrderError');
   const saveOfflineButton = $('saveOfflineOrder');
+  const editDialog = $('editOrderDialog');
+  const editForm = $('editOrderForm');
+  const editError = $('editOrderError');
+  const saveEditButton = $('saveEditOrder');
+  let orderPendingEdit = null;
   let reloadSessionCleared = false;
   let adminEmail = '';
   let orderPendingDelete = null;
@@ -41,9 +46,20 @@
     { value: 'pending', label: 'Pending' },
     { value: 'processing', label: 'Processing' },
     { value: 'completed', label: 'Completed' },
+    { value: 'partial', label: 'Partial' },
     { value: 'cancelled', label: 'Cancelled' }
   ];
   const normaliseStatus = value => value === 'new' ? 'pending' : value;
+
+  async function submitOrderUpdateWithMessage({ order, customerPhone = order.customer_phone, adWhatsapp = order.ad_whatsapp, details = order.details, message }) {
+    return client.rpc('admin_update_order', {
+      p_order_id: order.id,
+      p_customer_phone: customerPhone,
+      p_ad_whatsapp: adWhatsapp || null,
+      p_details: details,
+      p_customer_message: message
+    });
+  }
 
   function updateStatusBadge(badge, value) {
     const statusValue = normaliseStatus(value);
@@ -63,7 +79,7 @@
     section.replaceChildren();
     const items = [
       ['Processing started', order.processing_started_at],
-      ['Expected completion', order.completion_at],
+      ['Expected completion', order.status === 'partial' ? null : order.completion_at],
       ['Completed', order.completed_at]
     ].filter(([, value]) => value);
     if (!items.length) {
@@ -198,6 +214,8 @@
         ['orderDescription', 'Order details'],
         ['postLink', 'Facebook video link'],
         ['days', 'Duration', value => `${value} days`],
+        ['dailyBudgetUsd', 'Daily boost budget', value => `$${Number(value).toFixed(2)} USD`],
+        ['totalBudgetUsd', 'Total ad budget', value => `$${Number(value).toFixed(2)} USD`],
         ['paymentMethodLabel', 'Payment', value => value]
       ]);
       return container;
@@ -328,6 +346,9 @@
     const deleteButton = addText(headActions, 'button', 'Delete order', 'delete-order-button');
     deleteButton.type = 'button';
     deleteButton.addEventListener('click', () => requestOrderDeletion(order, card, deleteButton));
+    const editButton = addText(headActions, 'button', 'Edit order', 'edit-order-button');
+    editButton.type = 'button';
+    editButton.addEventListener('click', () => openOrderEditor(order, card, editButton));
     head.append(heading, headActions);
     card.append(head);
 
@@ -430,6 +451,75 @@
     return card;
   }
 
+  function updateEditBudgetTotal() {
+    const days = Number($('editOrderDays').value) || 0;
+    const daily = Number($('editDailyBudget').value) || 0;
+    $('editTotalBudget').textContent = days && daily ? `$${(days * daily).toFixed(2)}` : '—';
+  }
+
+  function openOrderEditor(order, card, button) {
+    orderPendingEdit = { order, card, button };
+    $('editCustomerPhone').value = order.customer_phone || '';
+    $('editAdWhatsapp').value = order.ad_whatsapp || '';
+    $('editCustomerName').value = order.details?.customerName || '';
+    $('editOrderDescription').value = order.details?.orderDescription || '';
+    $('editFacebookVideo').value = order.details?.postLink || '';
+    $('editOrderDays').value = order.details?.days ?? '';
+    $('editDailyBudget').value = order.details?.dailyBudgetUsd ?? '';
+    updateEditBudgetTotal();
+    editError.hidden = true;
+    editDialog.showModal();
+    $('editCustomerPhone').focus();
+  }
+
+  $('editOrderDays').addEventListener('input', updateEditBudgetTotal);
+  $('editDailyBudget').addEventListener('input', updateEditBudgetTotal);
+  $('cancelEditOrder').addEventListener('click', () => editDialog.close());
+  editDialog.addEventListener('close', () => {
+    orderPendingEdit = null;
+    editForm.reset();
+    editError.hidden = true;
+    saveEditButton.disabled = false;
+    saveEditButton.textContent = 'Save changes';
+  });
+  editForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!orderPendingEdit) return;
+    editError.hidden = true;
+    const { order } = orderPendingEdit;
+    const details = { ...(order.details || {}) };
+    details.customerName = $('editCustomerName').value.trim() || null;
+    details.orderDescription = $('editOrderDescription').value.trim();
+    details.postLink = $('editFacebookVideo').value.trim() || null;
+    if ($('editOrderDays').value) details.days = Number($('editOrderDays').value);
+    if ($('editDailyBudget').value) {
+      details.dailyBudgetUsd = Number($('editDailyBudget').value);
+      if (details.days) details.totalBudgetUsd = details.dailyBudgetUsd * Number(details.days);
+    }
+    saveEditButton.disabled = true;
+    saveEditButton.textContent = 'Saving…';
+    try {
+      const { data, error } = await submitOrderUpdateWithMessage({
+        order: orderPendingEdit.order,
+        customerPhone: $('editCustomerPhone').value.trim(),
+        adWhatsapp: $('editAdWhatsapp').value.trim(),
+        details,
+        message: $('editCustomerMessage').value.trim()
+      });
+      if (error) throw error;
+      Object.assign(orderPendingEdit.order, data);
+      orderPendingEdit.card.replaceWith(renderOrder(orderPendingEdit.order));
+      editDialog.close();
+      setStatus(`Order ${orderPendingEdit.order.order_number} updated. WhatsApp message queued for the customer.`);
+    } catch (error) {
+      console.error('Could not update order details.', error);
+      editError.textContent = error.message || 'Could not save order changes. Check that supabase/order_edit_setup.sql has been installed.';
+      editError.hidden = false;
+      saveEditButton.disabled = false;
+      saveEditButton.textContent = 'Save changes';
+    }
+  });
+
   async function loadOrders() {
     $('refreshOrders').disabled = true;
     list.replaceChildren();
@@ -474,13 +564,22 @@
 
   $('openOfflineOrder').addEventListener('click', () => {
     offlineForm.reset();
+    updateOfflineBudgetTotal();
     offlineError.hidden = true;
     offlineDialog.showModal();
     $('offlineCustomerPhone').focus();
   });
   $('cancelOfflineOrder').addEventListener('click', () => offlineDialog.close());
+  const updateOfflineBudgetTotal = () => {
+    const days = Number($('offlineOrderDays').value) || 0;
+    const daily = Number($('offlineDailyBudget').value) || 0;
+    $('offlineTotalBudget').textContent = `$${(days * daily).toFixed(2)}`;
+  };
+  $('offlineOrderDays').addEventListener('input', updateOfflineBudgetTotal);
+  $('offlineDailyBudget').addEventListener('input', updateOfflineBudgetTotal);
   offlineDialog.addEventListener('close', () => {
     offlineForm.reset();
+    updateOfflineBudgetTotal();
     offlineError.hidden = true;
     saveOfflineButton.disabled = false;
     saveOfflineButton.textContent = 'Create order';
@@ -512,7 +611,9 @@
         p_customer_name: $('offlineCustomerName').value.trim() || null,
         p_order_description: $('offlineOrderDescription').value.trim(),
         p_duration_days: Number($('offlineOrderDays').value),
-        p_facebook_video_link: videoLink || null
+        p_daily_budget_usd: Number($('offlineDailyBudget').value),
+        p_facebook_video_link: videoLink || null,
+        p_notification_events: Array.from(offlineForm.querySelectorAll('input[name="offline_notification"]:checked'), input => input.value)
       });
       if (error) throw error;
       if (!data?.order_number) throw new Error('Supabase did not return an order number.');
@@ -524,7 +625,7 @@
       console.error('Could not create offline order.', error);
       offlineError.textContent = error.message || 'Could not create the offline order.';
       if (error.message?.includes('admin_create_offline_order')) {
-        offlineError.textContent = 'Offline order setup is not installed yet. Run supabase/offline_orders_setup.sql in the Supabase SQL Editor.';
+        offlineError.textContent = 'Offline order setup is not installed yet. Run the full supabase/setup.sql file in the Supabase SQL Editor.';
       }
       offlineError.hidden = false;
       saveOfflineButton.disabled = false;

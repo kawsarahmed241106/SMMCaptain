@@ -8,7 +8,7 @@ To publish the revised Bengali site copy and support-menu defaults, and allow ca
 
 Before running it, enable Supabase Vault if needed. The script enables `pg_net` and `pg_cron`. Add a Vault secret named `make_order_webhook_url` whose value is your Make custom webhook URL. Keep Green API credentials only in Make, never in SQL or this repository.
 
-For current installations, run the entire updated `setup.sql` once in SQL Editor to add the cancellation-reason field, public tracker field, and cancellation notification event. Ensure the Make scenario routes include the new `order_cancelled` event after the SQL runs.
+For current installations, run the entire updated `setup.sql` once in SQL Editor to add the cancellation-reason field, public tracker field, and notification updates. Offline order entries save the selected automatic WhatsApp message types with each order. Update the Make `new_order` routes to filter on `send_customer_message = true` and `send_author_message = true` so only selected messages are sent. Ensure the Make scenario routes include the `order_cancelled` event after the SQL runs.
 
 ## Admin orders and public tracking
 
@@ -20,7 +20,7 @@ The tracker accepts an order ID or customer phone number. Phone searches return 
 
 The Make webhook receives phone numbers as international digits without `+`: `01570284251` becomes `8801570284251`. Make appends `@c.us` when constructing Green API's `chatId`, such as `8801570284251@c.us`.
 
-Use [`MAKE_GREEN_API_SETUP.md`](MAKE_GREEN_API_SETUP.md) for exact event routes, Green API request URL/body mappings, and troubleshooting. New orders include separate `customer_message` and `author_message` fields. Processing, expiry, completion, and cancellation events include the customer `message` field. The order ID is inserted into the message text by Supabase.
+Use [`MAKE_GREEN_API_SETUP.md`](MAKE_GREEN_API_SETUP.md) for exact event routes, Green API request URL/body mappings, and troubleshooting. New orders include separate `customer_message` and `author_message` fields. Processing, expiry, completion, and cancellation events include the customer `message` field. Supabase adds the order ID and target video link to the customer message templates when available.
 
 The database queues lifecycle events and retries explicit request failures. A `200 Accepted` response only means Make accepted the webhook; inspect its scenario history and Green API response/message logs for final delivery.
 
