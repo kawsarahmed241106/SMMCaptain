@@ -7,11 +7,11 @@
   <link rel="icon" type="image/svg+xml" href="../favicon.svg">
   <title>Campaign orders | SMMCaptain Admin</title>
   <link rel="stylesheet" href="style.css?v=20261025-1">
-  <link rel="stylesheet" href="orders.css?v=20261108-9">
+  <link rel="stylesheet" href="orders.css?v=20261108-10">
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="../supabase-config.js"></script>
   <script src="../brand-logo.js?v=20261028-2" defer></script>
-  <script src="orders.js?v=20261108-8" defer></script>
+  <script src="orders.js?v=20261108-12" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -54,6 +54,7 @@
       <p class="offline-budget-total" aria-live="polite">Total ad budget: <strong id="offlineTotalBudget">$2.00</strong></p>
       <fieldset class="offline-notification-options">
         <legend>Automatic WhatsApp messages</legend>
+        <label><input id="offlineNotificationAll" type="checkbox"> All</label>
         <label><input type="checkbox" name="offline_notification" value="new_order_customer"> New order message for customer</label>
         <label><input type="checkbox" name="offline_notification" value="new_order_author"> New order message for author</label>
         <label><input type="checkbox" name="offline_notification" value="processing_started"> Order processing message</label>
@@ -89,7 +90,7 @@
       <input id="editDailyBudget" type="number" min="2" max="1000" step="0.01">
       <p class="offline-budget-total" aria-live="polite">Total ad budget: <strong id="editTotalBudget">—</strong></p>
       <label for="editCustomerMessage">WhatsApp message to customer *</label>
-      <textarea id="editCustomerMessage" rows="4" maxlength="2000" placeholder="Write the update message to send to the customer" required></textarea>
+      <textarea id="editCustomerMessage" rows="10" maxlength="2000" placeholder="Write the update message to send to the customer" required></textarea>
       <p class="edit-order-error" id="editOrderError" role="alert" hidden></p>
       <div class="offline-order-actions">
         <button class="button ghost" type="button" id="cancelEditOrder">Cancel</button>

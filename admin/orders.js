@@ -51,13 +51,14 @@
   ];
   const normaliseStatus = value => value === 'new' ? 'pending' : value;
 
-  async function submitOrderUpdateWithMessage({ order, customerPhone = order.customer_phone, adWhatsapp = order.ad_whatsapp, details = order.details, message }) {
+  async function submitOrderUpdateWithMessage({ order, customerPhone = order.customer_phone, adWhatsapp = order.ad_whatsapp, details = order.details, message, status: nextStatus = null }) {
     return client.rpc('admin_update_order', {
       p_order_id: order.id,
       p_customer_phone: customerPhone,
       p_ad_whatsapp: adWhatsapp || null,
       p_details: details,
-      p_customer_message: message
+      p_customer_message: message,
+      p_status: nextStatus
     });
   }
 
@@ -383,10 +384,40 @@
     const saveCancellationButton = addText(cancellationFields, 'button', 'Save cancellation', 'button primary');
     saveCancellationButton.type = 'button';
     cancellationFields.prepend(cancellationLabel);
+    const partialFields = document.createElement('div');
+    partialFields.className = 'partial-status-fields';
+    partialFields.hidden = initialStatus !== 'partial';
+    const partialLabel = document.createElement('label');
+    partialLabel.textContent = 'WhatsApp message to customer';
+    const partialInput = document.createElement('textarea');
+    partialInput.rows = 10;
+    partialInput.maxLength = 2000;
+    partialInput.required = true;
+    partialInput.placeholder = `⚠️ *আপনার অর্ডারটি স্থগিত করা হয়েছে।*
+
+📌 বিস্তারিত জানতে অনুগ্রহ করে আমাদের মেসেজ করুন।
+
+🆔 *Order ID:* SC-20261028-1050
+
+🔗 Boost Video Link: {Video Link}
+
+🎬 *বুস্টের রেজাল্ট নিজেই দেখতে ভিডিওটি দেখুন:*
+https://youtu.be/uJWi-3a5Iss
+
+🚀 *আবার বুস্ট করতে এখনই ভিজিট করুন:*
+https://smmcaptain.xyz/
+
+আমাদের সার্ভিস নেওয়ার জন্য ধন্যবাদ। ❤️`;
+    partialInput.setAttribute('aria-label', `WhatsApp message for partial order ${order.order_number}`);
+    partialLabel.append(partialInput);
+    const sendPartialButton = addText(partialFields, 'button', 'Save Partial status & send message', 'button primary');
+    sendPartialButton.type = 'button';
+    partialFields.prepend(partialLabel);
     renderOrderTimer(card, order);
     const saveOrderStatus = async (nextStatus, cancellationReason = undefined) => {
       statusSelect.disabled = true;
       saveCancellationButton.disabled = true;
+      sendPartialButton.disabled = true;
       saveMessage.textContent = 'Saving…';
       saveMessage.classList.remove('is-error');
       try {
@@ -412,9 +443,18 @@
       } finally {
         statusSelect.disabled = false;
         saveCancellationButton.disabled = false;
+        sendPartialButton.disabled = false;
       }
     };
     statusSelect.addEventListener('change', () => {
+      if (statusSelect.value === 'partial') {
+        cancellationFields.hidden = true;
+        partialFields.hidden = false;
+        saveMessage.textContent = 'Enter the message to send with the Partial status, then save.';
+        partialInput.focus();
+        return;
+      }
+      partialFields.hidden = true;
       if (statusSelect.value === 'cancelled') {
         cancellationFields.hidden = false;
         saveMessage.textContent = 'Enter the cancellation reason, then save.';
@@ -434,8 +474,43 @@
       }
       saveOrderStatus('cancelled', reason);
     });
+    sendPartialButton.addEventListener('click', async () => {
+      const message = partialInput.value.trim();
+      if (!message) {
+        saveMessage.textContent = 'Enter a WhatsApp message to send to the customer.';
+        saveMessage.classList.add('is-error');
+        partialInput.focus();
+        return;
+      }
+      statusSelect.disabled = true;
+      sendPartialButton.disabled = true;
+      saveMessage.textContent = 'Saving status and sending message…';
+      saveMessage.classList.remove('is-error');
+      try {
+        const { data, error } = await submitOrderUpdateWithMessage({
+          order,
+          details: order.details,
+          message,
+          status: 'partial'
+        });
+        if (error) throw error;
+        Object.assign(order, data);
+        cancellationInput.value = order.cancellation_reason || '';
+        updateStatusBadge(badge, order.status);
+        renderOrderTimer(card, order);
+        moveOrderToStatusGroup(card, order.status);
+        saveMessage.textContent = 'Partial status saved. WhatsApp message queued for the customer.';
+      } catch (error) {
+        console.error(`Could not set Partial status for ${order.order_number}.`, error);
+        saveMessage.textContent = error.message || 'Could not save Partial status or queue its message.';
+        saveMessage.classList.add('is-error');
+      } finally {
+        statusSelect.disabled = false;
+        sendPartialButton.disabled = false;
+      }
+    });
     card.append(statusControl);
-    statusControl.append(statusLabel, statusSelect, cancellationFields, saveMessage);
+    statusControl.append(statusLabel, statusSelect, cancellationFields, partialFields, saveMessage);
     const contact = document.createElement('div');
     contact.className = 'order-contact';
     addText(contact, 'p', `Contact WhatsApp: ${order.customer_phone}`);
@@ -464,6 +539,24 @@
     $('editCustomerName').value = order.details?.customerName || '';
     $('editOrderDescription').value = order.details?.orderDescription || '';
     $('editFacebookVideo').value = order.details?.postLink || '';
+    $('editCustomerMessage').placeholder = `✅ আপনার অর্ডার সফলভাবে রিনিউ করা হয়েছে!
+
+📅 Renewal Duration: আরও [X] দিন
+💵 Boost Budget: $[X]
+
+🆔 Order ID:* SC-20261108-1049
+
+🔗 Boost Video Link: {Video Link}
+
+🎬 অর্ডারের রেজাল্ট নিজেই দেখতে ভিডিওটি দেখুন:
+https://youtu.be/uJWi-3a5Iss
+
+🚀 আবার অর্ডার করতে এবং অর্ডারের লাইভ আপডেট দেখতে ভিজিট করুন:
+https://smmcaptain.xyz/track
+
+কোনো কিছু জানার থাকলে বা অন্য কোনো সহযোগিতার জন্য আমাদের মেসেজ দিন।
+
+ধন্যবাদ ❤️`;
     $('editOrderDays').value = order.details?.days ?? '';
     $('editDailyBudget').value = order.details?.dailyBudgetUsd ?? '';
     updateEditBudgetTotal();
@@ -562,9 +655,22 @@
     }
   }
 
+  const offlineNotificationAll = $('offlineNotificationAll');
+  const offlineNotificationOptions = Array.from(offlineForm.querySelectorAll('input[name="offline_notification"]'));
+  function syncOfflineNotificationAll() {
+    const selectedCount = offlineNotificationOptions.filter(input => input.checked).length;
+    offlineNotificationAll.checked = selectedCount === offlineNotificationOptions.length;
+    offlineNotificationAll.indeterminate = selectedCount > 0 && selectedCount < offlineNotificationOptions.length;
+  }
+  offlineNotificationAll.addEventListener('change', () => {
+    offlineNotificationOptions.forEach(input => { input.checked = offlineNotificationAll.checked; });
+    offlineNotificationAll.indeterminate = false;
+  });
+  offlineNotificationOptions.forEach(input => input.addEventListener('change', syncOfflineNotificationAll));
   $('openOfflineOrder').addEventListener('click', () => {
     offlineForm.reset();
     updateOfflineBudgetTotal();
+    syncOfflineNotificationAll();
     offlineError.hidden = true;
     offlineDialog.showModal();
     $('offlineCustomerPhone').focus();
@@ -580,6 +686,7 @@
   offlineDialog.addEventListener('close', () => {
     offlineForm.reset();
     updateOfflineBudgetTotal();
+    syncOfflineNotificationAll();
     offlineError.hidden = true;
     saveOfflineButton.disabled = false;
     saveOfflineButton.textContent = 'Create order';

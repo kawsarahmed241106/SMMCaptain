@@ -74,7 +74,7 @@ begin
       'send_author_message', send_author_message,
       'customer_message', case when send_customer_message then
         E'✅ আপনার অর্ডার সফলভাবে সাবমিট হয়েছে!\n\n🆔 Order ID: ' || new.order_number ||
-        case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n🔗 Target Link: ' || (new.details->>'postLink') else '' end ||
+        case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n🔗 Boost Video Link: ' || (new.details->>'postLink') else '' end ||
         E'\n\n📦 অর্ডারের লাইভ আপডেট দেখতে ভিজিট করুন:\nhttps://smmcaptain.xyz/track\n\nকোনো কিছু জানার থাকলে বা অন্য কোনো সহযোগিতার জন্য মেসেজ দিন।\n\nধন্যবাদ ❤️'
         else null end,
       'author_message', case when send_author_message then E'Congrats, New Order Submitted\nOrder ID: ' || new.order_number || E'\nhttps://smmcaptain.xyz/admin/orders.html' else null end,

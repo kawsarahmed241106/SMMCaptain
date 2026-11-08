@@ -125,7 +125,7 @@ begin
      and public.offline_order_notification_enabled(new.details, 'processing_started') then
     insert into public.order_notification_queue (order_id, event_type, message)
     values (new.id, 'processing_started', 'আপনার Boost / Ad Run-এর কাজ শুরু হয়ে গেছে। সর্বোচ্চ ১–২ ঘণ্টার মধ্যে ক্যাম্পেইন অ্যাক্টিভ হয়ে যাবে। অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।' ||
-      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (new.details->>'postLink') else '' end || E'\n\n' ||
+      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Boost Video Link: ' || (new.details->>'postLink') else '' end || E'\n\n' ||
       '🎬 বুস্টের রেজাল্ট কীভাবে দেখবেন বুঝতে না পারলে নিচের ভিডিওটি দেখুন:' || E'\n' ||
       'https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||
       'কোনো কিছু জানার থাকলে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করবেন। 😊')
@@ -134,15 +134,16 @@ begin
         and public.offline_order_notification_enabled(new.details, 'order_completed') then
     insert into public.order_notification_queue (order_id, event_type, message)
     values (new.id, 'order_completed', E'✅ আপনার অর্ডারটি ইতিমধ্যে সফলভাবে সম্পন্ন হয়েছে।' ||
-      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (new.details->>'postLink') else '' end ||
+      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Boost Video Link: ' || (new.details->>'postLink') else '' end ||
       E'\n🆔 Order ID: ' || new.order_number || E'\n\n🚀 আবার বুস্ট করতে এখনই ভিজিট করুন:\nhttps://smmcaptain.xyz/\n\n🎬 বুস্টের রেজাল্ট নিজেই দেখতে ভিডিওটি দেখুন:\nhttps://youtu.be/uJWi-3a5Iss\n\nআমাদের সার্ভিস নেওয়ার জন্য ধন্যবাদ। ❤️')
     on conflict (order_id, event_type) do nothing;
   elsif new.status = 'cancelled' and old.status is distinct from new.status
         and public.offline_order_notification_enabled(new.details, 'order_cancelled') then
     insert into public.order_notification_queue (order_id, event_type, message)
     values (new.id, 'order_cancelled', E'❌ আপনার অর্ডারটি ক্যানসেল করা হয়েছে।' ||
-      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (new.details->>'postLink') else '' end ||
-      E'\n\n🆔 Order ID: ' || new.order_number || E'\n\n📦 ক্যানসেলের কারণ বা বিস্তারিত আপডেট জানতে অর্ডারটি ট্র্যাক করুন:\nhttps://smmcaptain.xyz/track\n\n🎬 বুস্টের রেজাল্ট দেখতে ভিডিওটি দেখুন:\nhttps://youtu.be/uJWi-3a5Iss\n\n🚀 আবার বুস্ট করতে অর্ডার করুন:\nhttps://smmcaptain.xyz/\n\nকোনো কিছু জানতে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করুন।\n\nধন্যবাদ ❤️')
+      E'\n\n🆔 Order ID: ' || new.order_number ||
+      case when nullif(pg_catalog.btrim(new.details->>'postLink'), '') is not null then E'\n\n🔗 Boost Video Link: ' || (new.details->>'postLink') else '' end ||
+      E'\n\n📦 ক্যানসেলের কারণ বা বিস্তারিত আপডেট জানতে অর্ডারটি ট্র্যাক করুন:\nhttps://smmcaptain.xyz/track\n\n🎬 বুস্টের রেজাল্ট দেখতে ভিডিওটি দেখুন:\nhttps://youtu.be/uJWi-3a5Iss\n\n🚀 আবার বুস্ট করতে অর্ডার করুন:\nhttps://smmcaptain.xyz/\n\nকোনো কিছু জানতে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করুন।\n\nধন্যবাদ ❤️')
     on conflict (order_id, event_type) do nothing;
   end if;
   return new;
@@ -187,7 +188,7 @@ begin
         order_row.id,
         'expiry_reminder',
         'আপনার Boost / Ad Campaign আগামী ৬ ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।' ||
-        case when nullif(pg_catalog.btrim(order_row.details->>'postLink'), '') is not null then E'\n\n🔗 Target Link: ' || (order_row.details->>'postLink') else '' end || E'\n\n' ||
+        case when nullif(pg_catalog.btrim(order_row.details->>'postLink'), '') is not null then E'\n\n🔗 Boost Video Link: ' || (order_row.details->>'postLink') else '' end || E'\n\n' ||
         'বুস্টের সময় বা বাজেট বাড়াতে চাইলে আমাদের জানাবেন অথবা ওয়েবসাইট থেকে আবার অর্ডার করতে পারেন।' || E'\n' ||
         '🔗 https://smmcaptain.xyz/' || E'\n\n' ||
         '🎬 বুস্টের রেজাল্ট দেখার ভিডিও: https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||

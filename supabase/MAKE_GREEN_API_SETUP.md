@@ -95,7 +95,7 @@ The cancellation reason is also included in `cancellation_reason` for reference.
 
 ### Admin order update
 
-The admin order editor queues the custom message entered in **WhatsApp message to customer**. Add a route with the filter `event = admin_order_update`, then send this payload to Green API:
+The admin order editor and the Partial status message box both queue their custom text using the `admin_order_update` event. Add a route with the filter `event = admin_order_update`, then send this payload to Green API:
 
 ```json
 {

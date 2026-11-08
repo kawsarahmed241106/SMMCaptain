@@ -62,7 +62,8 @@ create or replace function public.admin_update_order(
   p_customer_phone text,
   p_ad_whatsapp text,
   p_details jsonb,
-  p_customer_message text
+  p_customer_message text,
+  p_status text default null
 )
 returns jsonb
 language plpgsql
@@ -88,6 +89,9 @@ begin
   end if;
   if pg_catalog.length(customer_message) < 1 or pg_catalog.length(customer_message) > 2000 then
     raise exception 'Enter a customer message between 1 and 2000 characters.' using errcode = '22023';
+  end if;
+  if p_status is not null and p_status <> 'partial' then
+    raise exception 'This update only supports the Partial status.' using errcode = '22023';
   end if;
   phone_digits := pg_catalog.regexp_replace(phone_input, '[^0-9]', '', 'g');
   if phone_input like '00%' then
@@ -129,7 +133,9 @@ begin
      set customer_phone = '+' || phone_digits,
          ad_whatsapp = recipient_whatsapp,
          details = updated_details,
+         status = coalesce(p_status, o.status),
          completion_at = case
+           when p_status = 'partial' then null
            when o.status = 'processing' and duration_days is not null and o.processing_started_at is not null
              then o.processing_started_at + duration_days * interval '1 day'
            else o.completion_at
@@ -154,5 +160,5 @@ begin
 end;
 $$;
 
-revoke all on function public.admin_update_order(uuid, text, text, jsonb, text) from public, anon;
-grant execute on function public.admin_update_order(uuid, text, text, jsonb, text) to authenticated;
+revoke all on function public.admin_update_order(uuid, text, text, jsonb, text, text) from public, anon;
+grant execute on function public.admin_update_order(uuid, text, text, jsonb, text, text) to authenticated;
