@@ -19,6 +19,7 @@
   const editError = $('editOrderError');
   const saveEditButton = $('saveEditOrder');
   let orderPendingEdit = null;
+  let editMessageTemplateValue = '';
   let reloadSessionCleared = false;
   let adminEmail = '';
   let orderPendingDelete = null;
@@ -393,13 +394,13 @@
     partialInput.rows = 10;
     partialInput.maxLength = 2000;
     partialInput.required = true;
-    partialInput.placeholder = `⚠️ *আপনার অর্ডারটি স্থগিত করা হয়েছে।*
+    partialInput.value = `⚠️ *আপনার অর্ডারটি স্থগিত করা হয়েছে।*
 
 📌 বিস্তারিত জানতে অনুগ্রহ করে আমাদের মেসেজ করুন।
 
-🆔 *Order ID:* SC-20261028-1050
+🆔 *Order ID:* ${order.order_number}
 
-🔗 Boost Video Link: {Video Link}
+🔗 Boost Video Link: ${order.details?.postLink || '[Video Link]'}
 
 🎬 *বুস্টের রেজাল্ট নিজেই দেখতে ভিডিওটি দেখুন:*
 https://youtu.be/uJWi-3a5Iss
@@ -532,21 +533,18 @@ https://smmcaptain.xyz/
     $('editTotalBudget').textContent = days && daily ? `$${(days * daily).toFixed(2)}` : '—';
   }
 
-  function openOrderEditor(order, card, button) {
-    orderPendingEdit = { order, card, button };
-    $('editCustomerPhone').value = order.customer_phone || '';
-    $('editAdWhatsapp').value = order.ad_whatsapp || '';
-    $('editCustomerName').value = order.details?.customerName || '';
-    $('editOrderDescription').value = order.details?.orderDescription || '';
-    $('editFacebookVideo').value = order.details?.postLink || '';
-    $('editCustomerMessage').placeholder = `✅ আপনার অর্ডার সফলভাবে রিনিউ করা হয়েছে!
+  function buildEditOrderMessage(order) {
+    const renewalDays = $('editOrderDays').value || order.details?.days || '[X]';
+    const budget = $('editDailyBudget').value || order.details?.dailyBudgetUsd || '[X]';
+    const videoLink = $('editFacebookVideo').value.trim() || '[Video Link]';
+    return `✅ আপনার অর্ডার সফলভাবে রিনিউ করা হয়েছে!
 
-📅 Renewal Duration: আরও [X] দিন
-💵 Boost Budget: $[X]
+📅 Renewal Duration: আরও ${renewalDays} দিন
+💵 Boost Budget: $${budget}
 
-🆔 Order ID:* SC-20261108-1049
+🆔 Order ID:* ${order.order_number}
 
-🔗 Boost Video Link: {Video Link}
+🔗 Boost Video Link: ${videoLink}
 
 🎬 অর্ডারের রেজাল্ট নিজেই দেখতে ভিডিওটি দেখুন:
 https://youtu.be/uJWi-3a5Iss
@@ -557,6 +555,29 @@ https://smmcaptain.xyz/track
 কোনো কিছু জানার থাকলে বা অন্য কোনো সহযোগিতার জন্য আমাদের মেসেজ দিন।
 
 ধন্যবাদ ❤️`;
+  }
+
+  function refreshEditMessageTemplate() {
+    if (!orderPendingEdit) return;
+    const messageInput = $('editCustomerMessage');
+    if (messageInput.value !== editMessageTemplateValue) return;
+    editMessageTemplateValue = buildEditOrderMessage(orderPendingEdit.order);
+    messageInput.value = editMessageTemplateValue;
+  }
+
+  ['editOrderDays', 'editDailyBudget', 'editFacebookVideo'].forEach(id => {
+    $(id).addEventListener('input', refreshEditMessageTemplate);
+  });
+
+  function openOrderEditor(order, card, button) {
+    orderPendingEdit = { order, card, button };
+    $('editCustomerPhone').value = order.customer_phone || '';
+    $('editAdWhatsapp').value = order.ad_whatsapp || '';
+    $('editCustomerName').value = order.details?.customerName || '';
+    $('editOrderDescription').value = order.details?.orderDescription || '';
+    $('editFacebookVideo').value = order.details?.postLink || '';
+    editMessageTemplateValue = buildEditOrderMessage(order);
+    $('editCustomerMessage').value = editMessageTemplateValue;
     $('editOrderDays').value = order.details?.days ?? '';
     $('editDailyBudget').value = order.details?.dailyBudgetUsd ?? '';
     updateEditBudgetTotal();
@@ -570,6 +591,7 @@ https://smmcaptain.xyz/track
   $('cancelEditOrder').addEventListener('click', () => editDialog.close());
   editDialog.addEventListener('close', () => {
     orderPendingEdit = null;
+    editMessageTemplateValue = '';
     editForm.reset();
     editError.hidden = true;
     saveEditButton.disabled = false;

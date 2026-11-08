@@ -11,7 +11,7 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="../supabase-config.js"></script>
   <script src="../brand-logo.js?v=20261028-2" defer></script>
-  <script src="orders.js?v=20261108-12" defer></script>
+  <script src="orders.js?v=20261108-13" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -90,7 +90,7 @@
       <input id="editDailyBudget" type="number" min="2" max="1000" step="0.01">
       <p class="offline-budget-total" aria-live="polite">Total ad budget: <strong id="editTotalBudget">—</strong></p>
       <label for="editCustomerMessage">WhatsApp message to customer *</label>
-      <textarea id="editCustomerMessage" rows="10" maxlength="2000" placeholder="Write the update message to send to the customer" required></textarea>
+      <textarea id="editCustomerMessage" rows="10" maxlength="2000" required></textarea>
       <p class="edit-order-error" id="editOrderError" role="alert" hidden></p>
       <div class="offline-order-actions">
         <button class="button ghost" type="button" id="cancelEditOrder">Cancel</button>
