@@ -555,6 +555,114 @@ create index if not exists order_notification_queue_pending_idx
   on public.order_notification_queue (next_attempt_at, queued_at)
   where delivered_at is null and attempt_count < 5;
 
+create table if not exists public.scheduled_order_messages (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders(id) on delete cascade,
+  scheduled_at timestamptz not null,
+  message text not null check (pg_catalog.length(pg_catalog.btrim(message)) between 1 and 2000),
+  created_at timestamptz not null default clock_timestamp(),
+  request_id bigint,
+  request_sent_at timestamptz,
+  attempt_count integer not null default 0,
+  next_attempt_at timestamptz not null default clock_timestamp(),
+  sent_at timestamptz,
+  cancelled_at timestamptz,
+  last_error text
+);
+
+alter table public.scheduled_order_messages enable row level security;
+revoke all on public.scheduled_order_messages from public, anon, authenticated;
+grant select on public.scheduled_order_messages to authenticated;
+drop policy if exists "Site admins can read scheduled order messages" on public.scheduled_order_messages;
+create policy "Site admins can read scheduled order messages"
+  on public.scheduled_order_messages for select to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+create index if not exists scheduled_order_messages_due_idx
+  on public.scheduled_order_messages (scheduled_at, next_attempt_at)
+  where sent_at is null and cancelled_at is null and attempt_count < 5;
+
+create or replace function public.admin_schedule_order_message(
+  p_order_id uuid,
+  p_send_at_local timestamp without time zone,
+  p_message text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  order_row record;
+  scheduled_instant timestamptz;
+  message_text text := pg_catalog.btrim(coalesce(p_message, ''));
+  scheduled_row public.scheduled_order_messages%rowtype;
+begin
+  if coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') <> 'site_admin' then
+    raise exception 'Site admin access is required.' using errcode = '42501';
+  end if;
+  if p_order_id is null or p_send_at_local is null then
+    raise exception 'Choose an order and a Dhaka date and time.' using errcode = '22023';
+  end if;
+  if pg_catalog.length(message_text) < 1 or pg_catalog.length(message_text) > 2000 then
+    raise exception 'Enter a message between 1 and 2000 characters.' using errcode = '22023';
+  end if;
+
+  scheduled_instant := p_send_at_local at time zone 'Asia/Dhaka';
+  if scheduled_instant <= clock_timestamp() then
+    raise exception 'Choose a future date and time in Dhaka.' using errcode = '22023';
+  end if;
+
+  select o.id, o.order_number into order_row
+    from public.orders as o
+   where o.id = p_order_id and o.payment_status = 'paid';
+  if not found then
+    raise exception 'Paid order not found.' using errcode = 'P0002';
+  end if;
+
+  insert into public.scheduled_order_messages (order_id, scheduled_at, message)
+  values (order_row.id, scheduled_instant, message_text)
+  returning * into scheduled_row;
+
+  return pg_catalog.jsonb_build_object(
+    'id', scheduled_row.id,
+    'order_id', order_row.order_number,
+    'scheduled_at', scheduled_row.scheduled_at,
+    'message', scheduled_row.message,
+    'attempt_count', scheduled_row.attempt_count
+  );
+end;
+$$;
+revoke all on function public.admin_schedule_order_message(uuid, timestamp without time zone, text) from public, anon;
+grant execute on function public.admin_schedule_order_message(uuid, timestamp without time zone, text) to authenticated;
+
+create or replace function public.admin_cancel_scheduled_order_message(p_message_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  updated_id uuid;
+begin
+  if coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') <> 'site_admin' then
+    raise exception 'Site admin access is required.' using errcode = '42501';
+  end if;
+  update public.scheduled_order_messages
+     set cancelled_at = clock_timestamp()
+   where id = p_message_id
+     and sent_at is null
+     and cancelled_at is null
+     and request_id is null
+     and attempt_count = 0
+  returning id into updated_id;
+  if updated_id is null then
+    raise exception 'This message has already started sending or is no longer scheduled.' using errcode = '22023';
+  end if;
+end;
+$$;
+revoke all on function public.admin_cancel_scheduled_order_message(uuid) from public, anon;
+grant execute on function public.admin_cancel_scheduled_order_message(uuid) to authenticated;
+
 -- Existing orders already in Processing start their timer when this migration runs.
 update public.orders as o
    set processing_started_at = coalesce(o.processing_started_at, clock_timestamp()),
@@ -577,8 +685,7 @@ as $$
 declare
   duration_days integer;
 begin
-  if new.status = 'processing' and old.status is distinct from new.status
-     and public.offline_order_notification_enabled(new.details, 'processing_started') then
+  if new.status = 'processing' and old.status is distinct from new.status then
     if coalesce(new.details->>'days', '') !~ '^[0-9]{1,3}$' then
       raise exception 'Cannot start processing: this order has no valid duration.' using errcode = '22023';
     end if;
@@ -650,6 +757,23 @@ create trigger orders_enqueue_lifecycle_notification
   after update of status on public.orders
   for each row execute function public.enqueue_order_lifecycle_notification();
 
+create or replace function public.campaign_expiry_reminder_message(p_details jsonb)
+returns text
+language sql
+immutable
+set search_path = ''
+as $$
+  select 'আপনার Boost / Ad Campaign আগামী ' ||
+         case when p_details->>'days' = '1' then '৬' else '২৪' end ||
+         ' ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।' ||
+         case when nullif(pg_catalog.btrim(p_details->>'postLink'), '') is not null then E'\n\nBoost Video: ' || (p_details->>'postLink') else '' end || E'\n\n' ||
+         'বুস্টের সময় বা বাজেট বাড়াতে চাইলে আমাদের জানাবেন অথবা ওয়েবসাইট থেকে আবার অর্ডার করতে পারেন।' || E'\n' ||
+         '🔗 https://smmcaptain.xyz/' || E'\n\n' ||
+         '🎬 বুস্টের রেজাল্ট দেখার ভিডিও: https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||
+         'কোনো কিছু জানার থাকলে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করবেন। 😊';
+$$;
+revoke all on function public.campaign_expiry_reminder_message(jsonb) from public, anon, authenticated;
+
 create or replace function public.process_campaign_order_timers()
 returns void
 language plpgsql
@@ -659,23 +783,22 @@ as $$
 declare
   order_row record;
   notification_row record;
+  scheduled_message_row record;
   webhook_url text;
   customer_digits text;
   customer_phone_digits text;
   v_request_id bigint;
   dispatch_body jsonb;
 begin
-  -- Send reminders 24 hours before completion for multi-day orders, and six hours before one-day orders.
+  -- Send one-day reminders six hours before completion and longer-order reminders 24 hours before.
   for order_row in
-    select o.id, o.details, coalesce(nullif(o.details->>'days', '')::integer, 1) as duration_days
+    select o.id, o.details
       from public.orders as o
      where o.status = 'processing'
        and o.completion_at > clock_timestamp()
        and o.expiry_reminder_sent_at is null
-       and o.completion_at <= clock_timestamp() + case
-         when coalesce(nullif(o.details->>'days', '')::integer, 1) > 1 then interval '24 hours'
-         else interval '6 hours'
-       end
+       and o.completion_at <= clock_timestamp() +
+         case when o.details->>'days' = '1' then interval '6 hours' else interval '24 hours' end
      order by o.completion_at
      limit 100
      for update of o skip locked
@@ -685,14 +808,7 @@ begin
       values (
         order_row.id,
         'expiry_reminder',
-        case when order_row.duration_days > 1
-          then 'আপনার Boost / Ad Campaign আগামী 24 ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।'
-          else 'আপনার Boost / Ad Campaign আগামী ৬ ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।'
-        end || E'\n\n' ||
-        'বুস্টের সময় বা বাজেট বাড়াতে চাইলে আমাদের জানাবেন অথবা ওয়েবসাইট থেকে আবার অর্ডার করতে পারেন।' || E'\n' ||
-        '🔗 https://smmcaptain.xyz/' || E'\n\n' ||
-        '🎬 বুস্টের রেজাল্ট দেখার ভিডিও: https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||
-        'কোনো কিছু জানার থাকলে বা সাহায্যের প্রয়োজন হলে আমাদের মেসেজ করবেন। 😊'
+        public.campaign_expiry_reminder_message(order_row.details)
       )
       on conflict (order_id, event_type) do nothing;
     end if;
@@ -737,6 +853,26 @@ begin
     from net._http_response as r
    where q.request_id = r.id
      and q.delivered_at is null
+     and (r.status_code is null or r.status_code not between 200 and 299 or r.error_msg is not null or coalesce(r.timed_out, false));
+
+  update public.scheduled_order_messages as sm
+     set sent_at = r.created,
+         request_id = null,
+         last_error = null
+    from net._http_response as r
+   where sm.request_id = r.id
+     and sm.sent_at is null
+     and r.status_code between 200 and 299
+     and r.error_msg is null
+     and coalesce(r.timed_out, false) = false;
+
+  update public.scheduled_order_messages as sm
+     set request_id = null,
+         next_attempt_at = clock_timestamp() + interval '30 seconds',
+         last_error = coalesce(r.error_msg, 'Webhook returned HTTP ' || coalesce(r.status_code::text, 'error'))
+    from net._http_response as r
+   where sm.request_id = r.id
+     and sm.sent_at is null
      and (r.status_code is null or r.status_code not between 200 and 299 or r.error_msg is not null or coalesce(r.timed_out, false));
 
   select secret.decrypted_secret
@@ -803,12 +939,118 @@ begin
         notification_row.event_type, notification_row.order_number, sqlerrm;
     end;
   end loop;
+
+  for scheduled_message_row in
+    select sm.id, sm.order_id, sm.message, sm.attempt_count,
+           o.order_number, o.customer_phone, o.completion_at, o.cancellation_reason
+      from public.scheduled_order_messages as sm
+      join public.orders as o on o.id = sm.order_id
+     where sm.sent_at is null
+       and sm.cancelled_at is null
+       and sm.request_id is null
+       and sm.attempt_count < 5
+       and sm.scheduled_at <= clock_timestamp()
+       and sm.next_attempt_at <= clock_timestamp()
+     order by sm.scheduled_at
+     limit 50
+     for update of sm skip locked
+  loop
+    customer_digits := pg_catalog.regexp_replace(scheduled_message_row.customer_phone, '[^0-9]', '', 'g');
+    customer_phone_digits := case
+      when pg_catalog.left(pg_catalog.btrim(scheduled_message_row.customer_phone), 1) = '+' then customer_digits
+      when customer_digits like '880%' then customer_digits
+      when customer_digits like '0%' then '880' || pg_catalog.substr(customer_digits, 2)
+      else '880' || customer_digits
+    end;
+
+    dispatch_body := pg_catalog.jsonb_build_object(
+      'event', 'admin_order_update',
+      'event_id', 'scheduled:' || scheduled_message_row.id::text,
+      'order_id', scheduled_message_row.order_number,
+      'customer_phone', customer_phone_digits,
+      'message', scheduled_message_row.message,
+      'cancellation_reason', scheduled_message_row.cancellation_reason,
+      'completion_at', scheduled_message_row.completion_at,
+      'track_url', 'https://smmcaptain.xyz/track/'
+    );
+
+    begin
+      v_request_id := net.http_post(
+        url := webhook_url,
+        body := dispatch_body,
+        headers := pg_catalog.jsonb_build_object('Content-Type', 'application/json'),
+        timeout_milliseconds := 10000
+      );
+      update public.scheduled_order_messages
+         set request_id = v_request_id,
+             request_sent_at = clock_timestamp(),
+             attempt_count = attempt_count + 1,
+             last_error = null
+       where id = scheduled_message_row.id;
+    exception when others then
+      update public.scheduled_order_messages
+         set attempt_count = attempt_count + 1,
+             next_attempt_at = clock_timestamp() + interval '30 seconds',
+             last_error = sqlerrm
+       where id = scheduled_message_row.id;
+      raise warning 'Could not queue scheduled message for order %: %',
+        scheduled_message_row.order_number, sqlerrm;
+    end;
+  end loop;
 end;
 $$;
+
+drop function if exists public.admin_send_expiry_message_test(uuid);
 
 revoke all on function public.start_campaign_order_timer() from public, anon, authenticated;
 revoke all on function public.enqueue_order_lifecycle_notification() from public, anon, authenticated;
 revoke all on function public.process_campaign_order_timers() from public, anon, authenticated;
+
+-- Summarize all paid pending and processing order budgets for the admin dashboard.
+-- Processing balances decrease in full 24-hour intervals from processing_started_at.
+create or replace function public.admin_order_budget_summary()
+returns table (pending_ad_budget numeric, processing_remaining_balance numeric)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') <> 'site_admin' then
+    raise exception 'Site admin access is required.' using errcode = '42501';
+  end if;
+
+  return query
+  with order_budgets as (
+    select o.status,
+           case when coalesce(o.details->>'dailyBudgetUsd', '') ~ '^[0-9]+(\.[0-9]{1,2})?$'
+                then (o.details->>'dailyBudgetUsd')::numeric else 0::numeric end as daily_budget,
+           case when coalesce(o.details->>'days', '') ~ '^[0-9]{1,3}$'
+                     and (o.details->>'days')::integer between 1 and 365
+                then (o.details->>'days')::integer else 0 end as duration_days,
+           o.processing_started_at
+      from public.orders as o
+     where o.payment_status = 'paid'
+       and o.status in ('pending', 'processing')
+  )
+  select coalesce(sum(daily_budget * duration_days) filter (where status = 'pending'), 0),
+         coalesce(sum(
+           greatest(
+             daily_budget * duration_days - daily_budget * least(
+               duration_days,
+               greatest(
+                 0,
+                 floor(extract(epoch from (clock_timestamp() - coalesce(processing_started_at, clock_timestamp()))) / 86400)::integer
+               )
+             ),
+             0
+           )
+         ) filter (where status = 'processing'), 0)
+    from order_budgets;
+end;
+$$;
+
+revoke all on function public.admin_order_budget_summary() from public, anon;
+grant execute on function public.admin_order_budget_summary() to authenticated;
 
 -- Replace the track RPC to expose timer timestamps, never the phone or details.
 drop function if exists public.track_campaign_orders(text);
@@ -1032,15 +1274,15 @@ begin
   if phone_digits !~ '^[1-9][0-9]{7,14}$' then
     raise exception 'Enter a valid customer WhatsApp number.' using errcode = '22023';
   end if;
-  if pg_catalog.length(order_description) < 2 or pg_catalog.length(order_description) > 2000 then
-    raise exception 'Order details must be between 2 and 2000 characters.' using errcode = '22023';
+  if pg_catalog.length(order_description) > 2000 then
+    raise exception 'Order details must be 2000 characters or fewer.' using errcode = '22023';
   end if;
   if p_duration_days is null or p_duration_days < 1 or p_duration_days > 365 then
     raise exception 'Duration must be between 1 and 365 days.' using errcode = '22023';
   end if;
-  if daily_budget_usd is null or daily_budget_usd < 2 or daily_budget_usd > 1000
+  if daily_budget_usd is null or daily_budget_usd <= 0 or daily_budget_usd > 1000
      or daily_budget_usd <> pg_catalog.round(daily_budget_usd, 2) then
-    raise exception 'Daily boost budget must be between $2.00 and $1,000.00 USD, with up to two decimal places.' using errcode = '22023';
+    raise exception 'Daily boost budget must be greater than $0 and no more than $1,000.00 USD, with up to two decimal places.' using errcode = '22023';
   end if;
   if p_notification_events is null or pg_catalog.jsonb_typeof(p_notification_events) <> 'array'
      or exists (

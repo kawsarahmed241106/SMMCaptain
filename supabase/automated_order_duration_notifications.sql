@@ -170,17 +170,15 @@ declare
   v_request_id bigint;
   dispatch_body jsonb;
 begin
-  -- Send reminders 24 hours before completion for multi-day orders, and six hours before one-day orders.
+  -- Send one-day reminders six hours before completion and longer-order reminders 24 hours before.
   for order_row in
-    select o.id, o.details, coalesce(nullif(o.details->>'days', '')::integer, 1) as duration_days
+    select o.id, o.details
       from public.orders as o
      where o.status = 'processing'
        and o.completion_at > clock_timestamp()
        and o.expiry_reminder_sent_at is null
-       and o.completion_at <= clock_timestamp() + case
-         when coalesce(nullif(o.details->>'days', '')::integer, 1) > 1 then interval '24 hours'
-         else interval '6 hours'
-       end
+       and o.completion_at <= clock_timestamp() +
+         case when o.details->>'days' = '1' then interval '6 hours' else interval '24 hours' end
      order by o.completion_at
      limit 100
      for update of o skip locked
@@ -190,10 +188,10 @@ begin
       values (
         order_row.id,
         'expiry_reminder',
-        case when order_row.duration_days > 1
-          then 'আপনার Boost / Ad Campaign আগামী 24 ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।'
-          else 'আপনার Boost / Ad Campaign আগামী ৬ ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।'
-        end || E'\n\n' ||
+        'আপনার Boost / Ad Campaign আগামী ' ||
+        case when order_row.details->>'days' = '1' then '৬' else '২৪' end ||
+        ' ঘণ্টার মধ্যে সম্পন্ন হয়ে যাবে।' ||
+        case when nullif(pg_catalog.btrim(order_row.details->>'postLink'), '') is not null then E'\n\nBoost Video: ' || (order_row.details->>'postLink') else '' end || E'\n\n' ||
         'বুস্টের সময় বা বাজেট বাড়াতে চাইলে আমাদের জানাবেন অথবা ওয়েবসাইট থেকে আবার অর্ডার করতে পারেন।' || E'\n' ||
         '🔗 https://smmcaptain.xyz/' || E'\n\n' ||
         '🎬 বুস্টের রেজাল্ট দেখার ভিডিও: https://youtu.be/uJWi-3a5Iss' || E'\n\n' ||
