@@ -683,7 +683,16 @@ https://smmcaptain.xyz/
     const schedulePanel = document.createElement('details');
     schedulePanel.className = 'scheduled-message-panel';
     const scheduleSummary = document.createElement('summary');
-    scheduleSummary.textContent = 'Schedule a custom WhatsApp message';
+    scheduleSummary.className = 'scheduled-message-summary';
+    const scheduleIcon = addText(scheduleSummary, 'span', '✉', 'scheduled-message-icon');
+    scheduleIcon.setAttribute('aria-hidden', 'true');
+    const scheduleHeading = document.createElement('span');
+    scheduleHeading.className = 'scheduled-message-heading';
+    addText(scheduleHeading, 'strong', 'Schedule a WhatsApp message');
+    addText(scheduleHeading, 'small', 'Choose a Dhaka date and time, then write your message.');
+    scheduleSummary.append(scheduleHeading);
+    const scheduleChevron = addText(scheduleSummary, 'span', '', 'scheduled-message-chevron');
+    scheduleChevron.setAttribute('aria-hidden', 'true');
     schedulePanel.append(scheduleSummary);
     const scheduleContent = document.createElement('div');
     scheduleContent.className = 'scheduled-message-content';
