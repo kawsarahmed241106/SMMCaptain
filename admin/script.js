@@ -11,6 +11,7 @@
     heroDescription: 'পোস্ট বা ভিডিওর লিংক দিয়ে আপনি নিজেই এখন বুস্ট করতে পারবেন। আপনার পছন্দমতো কাস্টমার বেছে নিতে পারবেন। বাজেট, দিনের সংখ্যা এবং অন্যান্য সেটিংস নিজেই ঠিক করতে পারবেন। সবকিছু সেট করা হয়ে গেলে নিজেই বুস্টের অর্ডার সাবমিট করতে পারবেন।',
     orderGuideVideo: '',
     dollarRate: 150,
+    invoiceMobileBankingNumber: '01648883782',
     exchangeRateNote: '— এক্সট্রা কোনো সার্ভিস চার্জ নেই।',
     profileUrl: 'https://www.facebook.com/',
     profileLabel: 'Facebook Profile — Demo Link',
@@ -108,7 +109,7 @@
       if (keyWarning) showStatus(keyWarning, true);
     } catch (error) {
       $('loginError').textContent = error.message.includes('site_settings')
-        ? 'Admin login worked, but the database table or RLS setup is missing. Follow supabase/setup.sql.'
+        ? 'Admin login worked, but the database table or RLS setup is missing. Follow supabase/smmcaptain.sql.'
         : error.message;
     } finally {
       button.disabled = false;

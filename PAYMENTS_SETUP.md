@@ -4,7 +4,7 @@ The checkout sends orders to Supabase first, then creates a UddoktaPay payment l
 
 ## One-time Supabase setup
 
-1. In Supabase Dashboard → SQL Editor, run `supabase/payment_setup.sql` after the existing `supabase/setup.sql` migration. This adds payment tracking fields and updates the order RPC to calculate the amount using the admin exchange rate.
+1. In Supabase Dashboard → SQL Editor, run `supabase/smmcaptain.sql`. It installs the payment tracking schema and checkout RPC together with the rest of the database setup, and calculates order amounts using the admin exchange rate.
 2. In Supabase Dashboard → Authentication → Sign In / Providers, enable **Anonymous Sign-Ins**. The website uses an anonymous Supabase session to call the payment functions; it does not ask buyers to create accounts.
 3. In Supabase Dashboard → Edge Functions → Secrets, add:
    - `UDDOKTAPAY_API_KEY`: your private UddoktaPay API key.

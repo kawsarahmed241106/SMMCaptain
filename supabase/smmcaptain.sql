@@ -1,8 +1,11 @@
--- SMMCaptain complete Supabase setup. Run this file in Supabase SQL Editor.
--- It installs the base schema, paid checkout flow, tracking, lifecycle notifications, and offline orders.
--- Re-running refreshes the setup functions/policies and reschedules the order timer job.
+-- SMMCaptain master Supabase setup.
+-- This file replaces the previous individual setup and repair SQL scripts.
+-- Run in Supabase SQL Editor. It is safe to rerun for the current schema.
 
--- SECTION 1: Base schema, roles, and new-order notifications
+create extension if not exists pg_net;
+create extension if not exists pg_cron;
+
+-- SECTION 1: Extensions and base tables
 -- Run this file in Supabase Dashboard > SQL Editor.
 -- Create the admin user under Authentication > Users and disable public sign-ups.
 -- Run the role assignment at the bottom after that user exists.
@@ -13,52 +16,6 @@ create table if not exists public.site_settings (
   updated_at timestamptz not null default now()
 );
 
-update public.site_settings
-set settings = settings - 'heroEyebrow' - 'supportMessengerLink' - 'supportTelegramLink',
-    updated_at = now()
-where settings ? 'heroEyebrow'
-   or settings ? 'supportMessengerLink'
-   or settings ? 'supportTelegramLink';
-
-alter table public.site_settings enable row level security;
-
-grant select on public.site_settings to anon;
-grant select, insert, update on public.site_settings to authenticated;
-
-drop policy if exists "Public can read site settings" on public.site_settings;
-create policy "Public can read site settings"
-  on public.site_settings for select to anon
-  using (true);
-
-drop policy if exists "Site admins can read settings" on public.site_settings;
-create policy "Site admins can read settings"
-  on public.site_settings for select to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-
-drop policy if exists "Site admins can insert settings" on public.site_settings;
-create policy "Site admins can insert settings"
-  on public.site_settings for insert to authenticated
-  with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-
-drop policy if exists "Site admins can update settings" on public.site_settings;
-create policy "Site admins can update settings"
-  on public.site_settings for update to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin')
-  with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-
--- Grant the admin role to the SMMCaptain admin account.
--- Change this email if the account used to sign in at /admin/ is different.
--- If this file was run before the user was created, run this block again afterward.
-update auth.users
-set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb)
-    || '{"role":"site_admin"}'::jsonb
-where lower(email) = lower('smmcaptain@gmail.com');
-
--- Verify that the configured admin account has the required app-metadata role.
-select email, raw_app_meta_data ->> 'role' as app_role
-from auth.users
-where lower(email) = lower('smmcaptain@gmail.com');
-
 -- Orders are created only after verified payment finalization or through the admin-only offline order RPC.
 create table if not exists public.orders (
   id uuid primary key default gen_random_uuid(),
@@ -68,7 +25,8 @@ create table if not exists public.orders (
   customer_phone text not null,
   ad_whatsapp text not null default '',
   details jsonb not null default '{}'::jsonb,
-  status text not null default 'pending',
+  status text not null default 'pending'
+    check (status in ('pending', 'processing', 'partial', 'completed', 'cancelled')),
   payment_token uuid not null default gen_random_uuid(),
   payment_status text not null default 'unpaid',
   payment_invoice_id text,
@@ -77,69 +35,114 @@ create table if not exists public.orders (
   payment_method text,
   payment_transaction_id text,
   payment_attempted_at timestamptz,
-  paid_at timestamptz
+  paid_at timestamptz,
+  processing_started_at timestamptz,
+  completion_at timestamptz,
+  expiry_reminder_sent_at timestamptz,
+  completed_at timestamptz,
+  cancellation_reason text,
+  constraint orders_cancel_reason_required
+    check (status <> 'cancelled' or nullif(pg_catalog.btrim(cancellation_reason), '') is not null),
+  constraint orders_payment_status_check
+    check (payment_status in ('unpaid', 'creating', 'pending', 'paid', 'failed', 'cancelled'))
 );
 
--- Keep this base setup safe to rerun after payment_setup.sql has been applied.
-alter table public.orders
-  add column if not exists payment_token uuid not null default gen_random_uuid(),
-  add column if not exists payment_status text not null default 'unpaid',
-  add column if not exists payment_invoice_id text,
-  add column if not exists payment_url text,
-  add column if not exists payment_amount numeric(12, 2),
-  add column if not exists payment_method text,
-  add column if not exists payment_transaction_id text,
-  add column if not exists payment_attempted_at timestamptz,
-  add column if not exists paid_at timestamptz,
-  add column if not exists cancellation_reason text;
-
-alter table public.orders drop constraint if exists orders_cancel_reason_required;
-alter table public.orders add constraint orders_cancel_reason_required
-  check (status <> 'cancelled' or nullif(pg_catalog.btrim(cancellation_reason), '') is not null) not valid;
-
--- Pending is the initial public order status. Convert legacy `new` rows before
--- replacing the old constraint so this migration is safe to run more than once.
-alter table public.orders alter column status set default 'pending';
-alter table public.orders drop constraint if exists orders_status_check;
-alter table public.orders drop constraint if exists orders_status_workflow_check;
-update public.orders set status = 'pending' where status = 'new';
-alter table public.orders add constraint orders_status_workflow_check
-  check (status in ('pending', 'processing', 'partial', 'completed', 'cancelled'));
-
-alter table public.orders drop column if exists email_status;
-alter table public.orders alter column customer_email drop not null;
-
-create extension if not exists pg_net;
-
 create index if not exists orders_created_at_idx on public.orders (created_at desc);
-alter table public.orders enable row level security;
-revoke all on public.orders from public, anon, authenticated;
-grant select on public.orders to authenticated;
-grant update (status, cancellation_reason) on public.orders to authenticated;
-grant delete on public.orders to authenticated;
-
-drop policy if exists "Site admins can read orders" on public.orders;
-create policy "Site admins can read orders"
-  on public.orders for select to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-
-drop policy if exists "Site admins can update order status" on public.orders;
-create policy "Site admins can update order status"
-  on public.orders for update to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin')
-  with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-
-drop policy if exists "Site admins can delete orders" on public.orders;
-create policy "Site admins can delete orders"
-  on public.orders for delete to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+create index if not exists orders_payment_status_created_idx
+  on public.orders (payment_status, created_at desc);
+create index if not exists orders_processing_completion_idx
+  on public.orders (completion_at)
+  where status = 'processing';
 
 create table if not exists public.order_daily_counters (
   order_date date primary key,
   last_number integer not null
 );
-alter table public.order_daily_counters enable row level security;
-revoke all on public.order_daily_counters from anon, authenticated;
+
+create table if not exists public.order_payment_intents (
+  id uuid primary key default gen_random_uuid(),
+  checkout_token uuid not null unique default gen_random_uuid(),
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '24 hours'),
+  customer_phone text not null,
+  ad_whatsapp text not null default '',
+  details jsonb not null default '{}'::jsonb,
+  payment_status text not null default 'unpaid'
+    check (payment_status in ('unpaid', 'creating', 'pending', 'paid', 'failed', 'cancelled')),
+  payment_invoice_id text,
+  payment_url text,
+  payment_amount numeric(12, 2) not null,
+  payment_method text,
+  payment_transaction_id text,
+  payment_attempted_at timestamptz,
+  paid_at timestamptz,
+  created_order_id uuid
+);
+create index if not exists order_payment_intents_expiry_idx
+  on public.order_payment_intents (expires_at);
+create unique index if not exists order_payment_intents_invoice_uidx
+  on public.order_payment_intents (payment_invoice_id)
+  where payment_invoice_id is not null;
+
+create table if not exists public.order_notification_queue (
+  id bigint generated by default as identity primary key,
+  order_id uuid not null references public.orders(id) on delete cascade,
+  event_type text not null check (event_type in ('processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled', 'admin_order_update')),
+  message text not null,
+  queued_at timestamptz not null default clock_timestamp(),
+  next_attempt_at timestamptz not null default clock_timestamp(),
+  attempt_count integer not null default 0,
+  request_id bigint,
+  request_sent_at timestamptz,
+  delivered_at timestamptz,
+  last_error text,
+  unique (order_id, event_type)
+);
+create index if not exists order_notification_queue_pending_idx
+  on public.order_notification_queue (next_attempt_at, queued_at)
+  where delivered_at is null and attempt_count < 5;
+
+create table if not exists public.scheduled_order_messages (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders(id) on delete cascade,
+  scheduled_at timestamptz not null,
+  message text not null check (pg_catalog.length(pg_catalog.btrim(message)) between 1 and 2000),
+  created_at timestamptz not null default clock_timestamp(),
+  request_id bigint,
+  request_sent_at timestamptz,
+  attempt_count integer not null default 0,
+  next_attempt_at timestamptz not null default clock_timestamp(),
+  sent_at timestamptz,
+  cancelled_at timestamptz,
+  last_error text
+);
+create index if not exists scheduled_order_messages_due_idx
+  on public.scheduled_order_messages (scheduled_at, next_attempt_at)
+  where sent_at is null and cancelled_at is null and attempt_count < 5;
+
+create table if not exists public.custom_scheduled_messages (
+  id uuid primary key default gen_random_uuid(),
+  title text not null default '' check (pg_catalog.length(pg_catalog.btrim(title)) between 1 and 120),
+  recipient_phone text not null check (
+    pg_catalog.length(pg_catalog.regexp_replace(recipient_phone, '[^0-9]', '', 'g')) between 8 and 15
+  ),
+  scheduled_at timestamptz not null,
+  message text not null check (pg_catalog.length(pg_catalog.btrim(message)) between 1 and 2000),
+  created_at timestamptz not null default clock_timestamp(),
+  request_id bigint,
+  request_sent_at timestamptz,
+  attempt_count integer not null default 0,
+  next_attempt_at timestamptz not null default clock_timestamp(),
+  sent_at timestamptz,
+  cancelled_at timestamptz,
+  last_error text
+);
+-- Add the title to installations created before custom message titles existed.
+alter table public.custom_scheduled_messages
+  add column if not exists title text not null default '';
+create index if not exists custom_scheduled_messages_due_idx
+  on public.custom_scheduled_messages (scheduled_at, next_attempt_at)
+  where sent_at is null and cancelled_at is null and attempt_count < 5;
 
 -- Send a minimal order event to Make after the order transaction commits.
 -- Store the Make custom webhook URL in Supabase Vault as make_order_webhook_url.
@@ -234,99 +237,13 @@ exception when others then
 end;
 $$;
 
-drop trigger if exists orders_notify_make on public.orders;
-create trigger orders_notify_make
-  after insert on public.orders
-  for each row execute function public.notify_make_new_order();
-
--- SECTION 2: Payment schema and order policies
--- Payment API credentials belong in Supabase Edge Function secrets, never here.
-
-alter table public.orders
-  add column if not exists payment_token uuid not null default gen_random_uuid(),
-  add column if not exists payment_status text not null default 'unpaid',
-  add column if not exists payment_invoice_id text,
-  add column if not exists payment_url text,
-  add column if not exists payment_amount numeric(12, 2),
-  add column if not exists payment_method text,
-  add column if not exists payment_transaction_id text,
-  add column if not exists payment_attempted_at timestamptz,
-  add column if not exists paid_at timestamptz;
-
--- Keep order status consistent whether this migration is run before or after
--- the base setup. Existing `new` orders are displayed as Pending.
-alter table public.orders alter column status set default 'pending';
-alter table public.orders drop constraint if exists orders_status_check;
-alter table public.orders drop constraint if exists orders_status_workflow_check;
-update public.orders set status = 'pending' where status = 'new';
-alter table public.orders add constraint orders_status_workflow_check
-  check (status in ('pending', 'processing', 'partial', 'completed', 'cancelled'));
-
-grant update (status) on public.orders to authenticated;
-grant delete on public.orders to authenticated;
-drop policy if exists "Site admins can update order status" on public.orders;
-create policy "Site admins can update order status"
-  on public.orders for update to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin')
-  with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-
-drop policy if exists "Site admins can delete orders" on public.orders;
-create policy "Site admins can delete orders"
-  on public.orders for delete to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-
-do $$
-begin
-  if not exists (
-    select 1 from pg_constraint
-    where conrelid = 'public.orders'::regclass
-      and conname = 'orders_payment_status_check'
-  ) then
-    alter table public.orders
-      add constraint orders_payment_status_check
-      check (payment_status in ('unpaid', 'creating', 'pending', 'paid', 'failed', 'cancelled'));
-  end if;
-end
-$$;
-
-create index if not exists orders_payment_status_created_idx
-  on public.orders (payment_status, created_at desc);
-
--- SECTION 3: Payment-required checkout and public tracking RPC
+-- SECTION 2: Payment-required checkout and public tracking RPC
 -- Unpaid form submissions are stored only as private checkout intents. A row in
 -- public.orders (and its order ID/WhatsApp notification) is created only after
 -- the server verifies a completed UddoktaPay payment.
 
-create table if not exists public.order_payment_intents (
-  id uuid primary key default gen_random_uuid(),
-  checkout_token uuid not null unique default gen_random_uuid(),
-  created_at timestamptz not null default now(),
-  expires_at timestamptz not null default (now() + interval '24 hours'),
-  customer_phone text not null,
-  ad_whatsapp text not null default '',
-  details jsonb not null default '{}'::jsonb,
-  payment_status text not null default 'unpaid'
-    check (payment_status in ('unpaid', 'creating', 'pending', 'paid', 'failed', 'cancelled')),
-  payment_invoice_id text,
-  payment_url text,
-  payment_amount numeric(12, 2) not null,
-  payment_method text,
-  payment_transaction_id text,
-  payment_attempted_at timestamptz,
-  paid_at timestamptz,
-  created_order_id uuid
-);
-
-alter table public.order_payment_intents enable row level security;
-revoke all on public.order_payment_intents from public, anon, authenticated;
-grant all on public.order_payment_intents to service_role;
-create index if not exists order_payment_intents_expiry_idx
-  on public.order_payment_intents (expires_at);
-create unique index if not exists order_payment_intents_invoice_uidx
-  on public.order_payment_intents (payment_invoice_id)
-  where payment_invoice_id is not null;
-
 -- Disable the old RPC that inserted a public order before payment.
+-- Remove the deprecated pre-payment order RPC.
 drop function if exists public.create_campaign_order(text, text, jsonb);
 
 create or replace function public.create_campaign_checkout_intent(
@@ -492,94 +409,86 @@ $$;
 revoke all on function public.finalize_paid_campaign_order(uuid, text, text, text) from public, anon, authenticated;
 grant execute on function public.finalize_paid_campaign_order(uuid, text, text, text) to service_role;
 
--- SECTION 4: Order durations, status notifications, and public tracking details
+-- SECTION 3: Order durations, status notifications, and public tracking details
 -- It starts the order timer when an admin changes status to Processing,
 -- sends lifecycle events through the existing Make webhook, and schedules
 -- reminders/completion checks every 10 seconds using Supabase Cron.
 
-create extension if not exists pg_cron;
-
-alter table public.orders
-  add column if not exists processing_started_at timestamptz,
-  add column if not exists completion_at timestamptz,
-  add column if not exists expiry_reminder_sent_at timestamptz,
-  add column if not exists completed_at timestamptz,
-  add column if not exists cancellation_reason text;
-grant update (status, cancellation_reason) on public.orders to authenticated;
-alter table public.orders drop constraint if exists orders_cancel_reason_required;
-alter table public.orders add constraint orders_cancel_reason_required
-  check (status <> 'cancelled' or nullif(pg_catalog.btrim(cancellation_reason), '') is not null) not valid;
-
-create index if not exists orders_processing_completion_idx
-  on public.orders (completion_at)
-  where status = 'processing';
-
-create table if not exists public.order_notification_queue (
-  id bigint generated by default as identity primary key,
-  order_id uuid not null references public.orders(id) on delete cascade,
-  event_type text not null check (event_type in ('processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled', 'admin_order_update')),
-  message text not null,
-  queued_at timestamptz not null default clock_timestamp(),
-  next_attempt_at timestamptz not null default clock_timestamp(),
-  attempt_count integer not null default 0,
-  request_id bigint,
-  request_sent_at timestamptz,
-  delivered_at timestamptz,
-  last_error text,
-  unique (order_id, event_type)
-);
-
-do $$
+create or replace function public.admin_schedule_custom_message(
+  p_recipient_phone text,
+  p_title text,
+  p_send_at_local timestamp without time zone,
+  p_message text
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
 declare
-  check_name text;
+  phone_text text := pg_catalog.btrim(coalesce(p_recipient_phone, ''));
+  title_text text := pg_catalog.btrim(coalesce(p_title, ''));
+  message_text text := pg_catalog.btrim(coalesce(p_message, ''));
+  phone_digits text := pg_catalog.regexp_replace(coalesce(p_recipient_phone, ''), '[^0-9]', '', 'g');
+  scheduled_instant timestamptz;
+  scheduled_id uuid;
 begin
-  for check_name in
-    select conname
-      from pg_catalog.pg_constraint
-     where conrelid = 'public.order_notification_queue'::regclass
-       and contype = 'c'
-       and pg_catalog.pg_get_constraintdef(oid) ilike '%event_type%'
-  loop
-    execute pg_catalog.format('alter table public.order_notification_queue drop constraint %I', check_name);
-  end loop;
+  if coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') <> 'site_admin' then
+    raise exception 'Site admin access is required.' using errcode = '42501';
+  end if;
+  if p_send_at_local is null then
+    raise exception 'Choose a date and time.' using errcode = '22023';
+  end if;
+  if pg_catalog.length(phone_digits) < 8 or pg_catalog.length(phone_digits) > 15 then
+    raise exception 'Enter a WhatsApp number with 8 to 15 digits.' using errcode = '22023';
+  end if;
+  if pg_catalog.length(title_text) < 1 or pg_catalog.length(title_text) > 120 then
+    raise exception 'Enter a title between 1 and 120 characters.' using errcode = '22023';
+  end if;
+  if pg_catalog.length(message_text) < 1 or pg_catalog.length(message_text) > 2000 then
+    raise exception 'Enter a message between 1 and 2000 characters.' using errcode = '22023';
+  end if;
+  scheduled_instant := p_send_at_local at time zone 'Asia/Dhaka';
+  if scheduled_instant <= clock_timestamp() then
+    raise exception 'Choose a future date and time in Dhaka.' using errcode = '22023';
+  end if;
+  insert into public.custom_scheduled_messages (title, recipient_phone, scheduled_at, message)
+  values (title_text, phone_text, scheduled_instant, message_text)
+  returning id into scheduled_id;
+  return scheduled_id;
 end;
 $$;
-alter table public.order_notification_queue
-  add constraint order_notification_queue_event_type_check
-  check (event_type in ('processing_started', 'expiry_reminder', 'order_completed', 'order_cancelled', 'admin_order_update'));
+drop function if exists public.admin_schedule_custom_message(text, timestamp without time zone, text);
+revoke all on function public.admin_schedule_custom_message(text, text, timestamp without time zone, text) from public, anon;
+grant execute on function public.admin_schedule_custom_message(text, text, timestamp without time zone, text) to authenticated;
 
-alter table public.order_notification_queue enable row level security;
-revoke all on public.order_notification_queue from public, anon, authenticated;
-grant all on public.order_notification_queue to service_role;
-create index if not exists order_notification_queue_pending_idx
-  on public.order_notification_queue (next_attempt_at, queued_at)
-  where delivered_at is null and attempt_count < 5;
-
-create table if not exists public.scheduled_order_messages (
-  id uuid primary key default gen_random_uuid(),
-  order_id uuid not null references public.orders(id) on delete cascade,
-  scheduled_at timestamptz not null,
-  message text not null check (pg_catalog.length(pg_catalog.btrim(message)) between 1 and 2000),
-  created_at timestamptz not null default clock_timestamp(),
-  request_id bigint,
-  request_sent_at timestamptz,
-  attempt_count integer not null default 0,
-  next_attempt_at timestamptz not null default clock_timestamp(),
-  sent_at timestamptz,
-  cancelled_at timestamptz,
-  last_error text
-);
-
-alter table public.scheduled_order_messages enable row level security;
-revoke all on public.scheduled_order_messages from public, anon, authenticated;
-grant select on public.scheduled_order_messages to authenticated;
-drop policy if exists "Site admins can read scheduled order messages" on public.scheduled_order_messages;
-create policy "Site admins can read scheduled order messages"
-  on public.scheduled_order_messages for select to authenticated
-  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
-create index if not exists scheduled_order_messages_due_idx
-  on public.scheduled_order_messages (scheduled_at, next_attempt_at)
-  where sent_at is null and cancelled_at is null and attempt_count < 5;
+create or replace function public.admin_cancel_custom_scheduled_message(p_message_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  updated_id uuid;
+begin
+  if coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') <> 'site_admin' then
+    raise exception 'Site admin access is required.' using errcode = '42501';
+  end if;
+  update public.custom_scheduled_messages
+     set cancelled_at = clock_timestamp()
+   where id = p_message_id
+     and sent_at is null
+     and cancelled_at is null
+     and request_id is null
+     and attempt_count = 0
+  returning id into updated_id;
+  if updated_id is null then
+    raise exception 'This message has already started sending or is no longer scheduled.' using errcode = '22023';
+  end if;
+end;
+$$;
+revoke all on function public.admin_cancel_custom_scheduled_message(uuid) from public, anon;
+grant execute on function public.admin_cancel_custom_scheduled_message(uuid) to authenticated;
 
 create or replace function public.admin_schedule_order_message(
   p_order_id uuid,
@@ -709,13 +618,6 @@ begin
 end;
 $$;
 
-drop trigger if exists orders_start_duration_timer on public.orders;
-create trigger orders_start_duration_timer
-  before update of status on public.orders
-  for each row execute function public.start_campaign_order_timer();
-
-update public.orders set completion_at = null, completed_at = null where status = 'partial';
-
 create or replace function public.enqueue_order_lifecycle_notification()
 returns trigger
 language plpgsql
@@ -752,11 +654,6 @@ begin
 end;
 $$;
 
-drop trigger if exists orders_enqueue_lifecycle_notification on public.orders;
-create trigger orders_enqueue_lifecycle_notification
-  after update of status on public.orders
-  for each row execute function public.enqueue_order_lifecycle_notification();
-
 create or replace function public.campaign_expiry_reminder_message(p_details jsonb)
 returns text
 language sql
@@ -784,6 +681,7 @@ declare
   order_row record;
   notification_row record;
   scheduled_message_row record;
+  custom_scheduled_message_row record;
   webhook_url text;
   customer_digits text;
   customer_phone_digits text;
@@ -867,6 +765,26 @@ begin
      and coalesce(r.timed_out, false) = false;
 
   update public.scheduled_order_messages as sm
+     set request_id = null,
+         next_attempt_at = clock_timestamp() + interval '30 seconds',
+         last_error = coalesce(r.error_msg, 'Webhook returned HTTP ' || coalesce(r.status_code::text, 'error'))
+    from net._http_response as r
+   where sm.request_id = r.id
+     and sm.sent_at is null
+     and (r.status_code is null or r.status_code not between 200 and 299 or r.error_msg is not null or coalesce(r.timed_out, false));
+
+  update public.custom_scheduled_messages as sm
+     set sent_at = r.created,
+         request_id = null,
+         last_error = null
+    from net._http_response as r
+   where sm.request_id = r.id
+     and sm.sent_at is null
+     and r.status_code between 200 and 299
+     and r.error_msg is null
+     and coalesce(r.timed_out, false) = false;
+
+  update public.custom_scheduled_messages as sm
      set request_id = null,
          next_attempt_at = clock_timestamp() + interval '30 seconds',
          last_error = coalesce(r.error_msg, 'Webhook returned HTTP ' || coalesce(r.status_code::text, 'error'))
@@ -997,6 +915,58 @@ begin
         scheduled_message_row.order_number, sqlerrm;
     end;
   end loop;
+
+  for custom_scheduled_message_row in
+    select sm.id, sm.recipient_phone, sm.message, sm.attempt_count
+      from public.custom_scheduled_messages as sm
+     where sm.sent_at is null
+       and sm.cancelled_at is null
+       and sm.request_id is null
+       and sm.attempt_count < 5
+       and sm.scheduled_at <= clock_timestamp()
+       and sm.next_attempt_at <= clock_timestamp()
+     order by sm.scheduled_at
+     limit 50
+     for update of sm skip locked
+  loop
+    customer_digits := pg_catalog.regexp_replace(custom_scheduled_message_row.recipient_phone, '[^0-9]', '', 'g');
+    customer_phone_digits := case
+      when pg_catalog.left(pg_catalog.btrim(custom_scheduled_message_row.recipient_phone), 1) = '+' then customer_digits
+      when customer_digits like '880%' then customer_digits
+      when customer_digits like '0%' then '880' || pg_catalog.substr(customer_digits, 2)
+      else '880' || customer_digits
+    end;
+    dispatch_body := pg_catalog.jsonb_build_object(
+      'event', 'admin_order_update',
+      'event_id', 'custom-scheduled:' || custom_scheduled_message_row.id::text,
+      'order_id', 'custom',
+      'customer_phone', customer_phone_digits,
+      'message', custom_scheduled_message_row.message,
+      'track_url', 'https://smmcaptain.xyz/track/'
+    );
+    begin
+      v_request_id := net.http_post(
+        url := webhook_url,
+        body := dispatch_body,
+        headers := pg_catalog.jsonb_build_object('Content-Type', 'application/json'),
+        timeout_milliseconds := 10000
+      );
+      update public.custom_scheduled_messages
+         set request_id = v_request_id,
+             request_sent_at = clock_timestamp(),
+             attempt_count = attempt_count + 1,
+             last_error = null
+       where id = custom_scheduled_message_row.id;
+    exception when others then
+      update public.custom_scheduled_messages
+         set attempt_count = attempt_count + 1,
+             next_attempt_at = clock_timestamp() + interval '30 seconds',
+             last_error = sqlerrm
+       where id = custom_scheduled_message_row.id;
+      raise warning 'Could not queue custom scheduled message %: %',
+        custom_scheduled_message_row.id, sqlerrm;
+    end;
+  end loop;
 end;
 $$;
 
@@ -1053,6 +1023,8 @@ revoke all on function public.admin_order_budget_summary() from public, anon;
 grant execute on function public.admin_order_budget_summary() to authenticated;
 
 -- Replace the track RPC to expose timer timestamps, never the phone or details.
+-- Retire the legacy single-order tracker RPC.
+drop function if exists public.track_campaign_order(text);
 drop function if exists public.track_campaign_orders(text);
 create function public.track_campaign_orders(p_search text)
 returns table (
@@ -1101,24 +1073,7 @@ $$;
 revoke all on function public.track_campaign_orders(text) from public;
 grant execute on function public.track_campaign_orders(text) to anon, authenticated;
 
--- Schedule a lightweight check every 10 seconds (the project is PostgreSQL 17).
-do $$
-declare
-  existing_job record;
-begin
-  for existing_job in select jobid from cron.job where jobname = 'campaign-order-duration-timers' loop
-    perform cron.unschedule(existing_job.jobid);
-  end loop;
-  perform cron.schedule(
-    'campaign-order-duration-timers',
-    '10 seconds',
-    'select public.process_campaign_order_timers();'
-  );
-end;
-$$;
-
-
--- SECTION 5: Admin edits to existing orders
+-- SECTION 4: Admin edits to existing orders
 drop function if exists public.admin_update_order(uuid, text, text, jsonb);
 drop function if exists public.admin_update_order(uuid, text, text, jsonb, text);
 drop function if exists public.admin_update_order(uuid, text, text, jsonb, text, text);
@@ -1223,7 +1178,7 @@ $$;
 revoke all on function public.admin_update_order(uuid, text, text, jsonb, text, text) from public, anon;
 grant execute on function public.admin_update_order(uuid, text, text, jsonb, text, text) to authenticated;
 
--- SECTION 6: Admin-created offline orders
+-- SECTION 5: Admin-created offline orders
 -- These orders share the regular dated order number sequence, start as Pending,
 -- and send the same Make order/status notifications as online orders.
 
@@ -1350,13 +1305,139 @@ $$;
 revoke all on function public.admin_create_offline_order(text, text, text, integer, numeric, text, jsonb) from public, anon;
 grant execute on function public.admin_create_offline_order(text, text, text, integer, numeric, text, jsonb) to authenticated;
 
--- Send the same Make order-confirmation event for offline orders as online orders.
+-- Remove the temporary helper from databases where an earlier setup version installed it.
+drop function if exists public.send_test_campaign_order_expiry_reminder(uuid);
+
+-- SECTION 6: Triggers
 drop trigger if exists orders_notify_make on public.orders;
 create trigger orders_notify_make
   after insert on public.orders
-  for each row
-  execute function public.notify_make_new_order();
+  for each row execute function public.notify_make_new_order();
+drop trigger if exists orders_start_duration_timer on public.orders;
+create trigger orders_start_duration_timer
+  before update of status on public.orders
+  for each row execute function public.start_campaign_order_timer();
+drop trigger if exists orders_enqueue_lifecycle_notification on public.orders;
+create trigger orders_enqueue_lifecycle_notification
+  after update of status on public.orders
+  for each row execute function public.enqueue_order_lifecycle_notification();
 
+-- SECTION 7: RLS policies and grants
+alter table public.site_settings enable row level security;
+grant select on public.site_settings to anon;
+grant select, insert, update on public.site_settings to authenticated;
+drop policy if exists "Public can read site settings" on public.site_settings;
+create policy "Public can read site settings"
+  on public.site_settings for select to anon using (true);
+drop policy if exists "Site admins can read settings" on public.site_settings;
+create policy "Site admins can read settings"
+  on public.site_settings for select to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+drop policy if exists "Site admins can insert settings" on public.site_settings;
+create policy "Site admins can insert settings"
+  on public.site_settings for insert to authenticated
+  with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+drop policy if exists "Site admins can update settings" on public.site_settings;
+create policy "Site admins can update settings"
+  on public.site_settings for update to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin')
+  with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
 
--- Remove the temporary helper from databases where an earlier setup version installed it.
-drop function if exists public.send_test_campaign_order_expiry_reminder(uuid);
+alter table public.orders enable row level security;
+revoke all on public.orders from public, anon, authenticated;
+grant select on public.orders to authenticated;
+grant update (status, cancellation_reason) on public.orders to authenticated;
+grant delete on public.orders to authenticated;
+drop policy if exists "Site admins can read orders" on public.orders;
+create policy "Site admins can read orders"
+  on public.orders for select to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+drop policy if exists "Site admins can update order status" on public.orders;
+create policy "Site admins can update order status"
+  on public.orders for update to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin')
+  with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+drop policy if exists "Site admins can delete orders" on public.orders;
+create policy "Site admins can delete orders"
+  on public.orders for delete to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+
+alter table public.order_daily_counters enable row level security;
+revoke all on public.order_daily_counters from anon, authenticated;
+alter table public.order_payment_intents enable row level security;
+revoke all on public.order_payment_intents from public, anon, authenticated;
+grant all on public.order_payment_intents to service_role;
+alter table public.order_notification_queue enable row level security;
+revoke all on public.order_notification_queue from public, anon, authenticated;
+grant all on public.order_notification_queue to service_role;
+
+alter table public.scheduled_order_messages enable row level security;
+revoke all on public.scheduled_order_messages from public, anon, authenticated;
+grant select on public.scheduled_order_messages to authenticated;
+drop policy if exists "Site admins can read scheduled order messages" on public.scheduled_order_messages;
+create policy "Site admins can read scheduled order messages"
+  on public.scheduled_order_messages for select to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+
+alter table public.custom_scheduled_messages enable row level security;
+revoke all on public.custom_scheduled_messages from public, anon, authenticated;
+grant select on public.custom_scheduled_messages to authenticated;
+drop policy if exists "Site admins can read custom scheduled messages" on public.custom_scheduled_messages;
+create policy "Site admins can read custom scheduled messages"
+  on public.custom_scheduled_messages for select to authenticated
+  using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'site_admin');
+
+-- Apply the current site copy while preserving unrelated admin settings.
+update public.site_settings
+set settings = settings - 'heroEyebrow' - 'supportMessengerLink' - 'supportTelegramLink',
+    updated_at = now()
+where settings ? 'heroEyebrow'
+   or settings ? 'supportMessengerLink'
+   or settings ? 'supportTelegramLink';
+
+insert into public.site_settings (id, settings)
+values (1, jsonb_build_object(
+  'topNote', 'বুস্ট করুন খুব সহজে',
+  'heroTitle', 'এখন আপনার বিজনেসের জন্য বুস্ট বা অ্যাড রান করুন আপনি নিজেই।',
+  'heroDescription', 'পোস্ট বা ভিডিওর লিংক দিয়ে আপনি নিজেই এখন বুস্ট করতে পারবেন। আপনার পছন্দমতো কাস্টমার বেছে নিতে পারবেন। বাজেট, দিনের সংখ্যা এবং অন্যান্য সেটিংস নিজেই ঠিক করতে পারবেন। সবকিছু সেট করা হয়ে গেলে নিজেই বুস্টের অর্ডার সাবমিট করতে পারবেন।',
+  'exchangeRateNote', '— এক্সট্রা কোনো সার্ভিস চার্জ নেই।',
+  'dollarRate', 150,
+  'invoiceMobileBankingNumber', '01648883782',
+  'instructionVideo', 'https://youtu.be/O_YPBHqmFxQ?si=zcvCkVSxzFRAY7DM',
+  'supportWhatsappCommunityLink', 'https://chat.whatsapp.com/IdRgMpDssqZDy68i29Iq2H',
+  'supportCallNumber', '01300400618'
+))
+on conflict (id) do update
+set settings = (
+      (public.site_settings.settings || (excluded.settings - 'invoiceMobileBankingNumber'))
+      || jsonb_build_object(
+        'invoiceMobileBankingNumber',
+        coalesce(public.site_settings.settings->>'invoiceMobileBankingNumber', '01648883782'),
+        'dollarRate',
+        coalesce(public.site_settings.settings->'dollarRate', '150'::jsonb)
+      )
+    ) - 'heroEyebrow' - 'supportMessengerLink' - 'supportTelegramLink',
+    updated_at = now();
+
+-- Grant admin access to the original account if it exists. For a different
+-- account, replace the email below before running this section.
+update auth.users
+set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb)
+    || '{"role":"site_admin"}'::jsonb
+where lower(email) = lower('smmcaptain@gmail.com');
+
+-- Schedule the campaign lifecycle and custom message processor every 10 seconds.
+do $$
+declare
+  existing_job record;
+begin
+  for existing_job in select jobid from cron.job where jobname = 'campaign-order-duration-timers' loop
+    perform cron.unschedule(existing_job.jobid);
+  end loop;
+  perform cron.schedule(
+    'campaign-order-duration-timers',
+    '10 seconds',
+    'select public.process_campaign_order_timers();'
+  );
+end;
+$$;

@@ -6,6 +6,15 @@
   const list = $('ordersList');
   const statusNav = $('ordersStatusNav');
   const budgetSummary = $('orderBudgetSummary');
+  const customScheduleForm = $('customScheduleForm');
+  const customScheduleList = $('customScheduleList');
+  const customScheduleTabs = $('customScheduleTabs');
+  const invoiceForm = $('invoiceForm');
+  let customScheduledMessages = [];
+  let activeCustomMessageStatus = 'scheduled';
+  const orderManagementView = $('orderManagementView');
+  const customScheduleView = $('customScheduleView');
+  const invoiceView = $('invoiceView');
   const orderSearchForm = $('orderSearchForm');
   const orderSearchInput = $('orderSearchInput');
   const searchOrdersButton = $('searchOrdersButton');
@@ -46,12 +55,130 @@
   const formatDate = value => new Intl.DateTimeFormat('en-GB', {
     dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Dhaka'
   }).format(new Date(value)) + ' (Bangladesh time)';
+  const formatInvoiceNumber = value => new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(Number(value) || 0);
+  function updateInvoiceTotals() {
+    const totalBudget = (Number($('invoiceDailyBudget').value) || 0) * (Number($('invoiceDuration').value) || 0);
+    const totalPayable = totalBudget * (Number($('invoiceDollarRate').value) || 0);
+    $('invoiceTotalBudget').value = '$' + formatInvoiceNumber(totalBudget);
+    $('invoiceTotalPayable').value = '৳' + formatInvoiceNumber(totalPayable);
+  }
+  function buildInvoiceMessage({ dailyBudget, duration, rate, mobileNumber }) {
+    const totalBudget = dailyBudget * duration;
+    const totalPayable = totalBudget * rate;
+    return `আপনি কাইন্ডলি নিচের ইনভয়েস অনুযায়ী পেমেন্টটি কনফার্ম করে আমাদের জানাবেন।
+
+━━━━━━━━━━━━━━
+📢 CAMPAIGN DETAILS
+- Daily Budget: $${formatInvoiceNumber(dailyBudget)}
+- Duration: ${duration} Days
+- Total Budget: $${formatInvoiceNumber(totalBudget)}
+
+💰 PAYMENT SUMMARY
+- Dollar Rate: ৳${formatInvoiceNumber(rate)}
+- Total Payable: ৳${formatInvoiceNumber(totalPayable)}/-
+
+━━━━━━━━━━━━━━
+📱 MOBILE BANKING (SEND MONEY)
+Number: ${mobileNumber}
+Personal Number – Send Money
+bKash | Nagad | Rocket | Upay
+
+🏦 BANK ACCOUNT DETAILS
+
+👤 Account Name: Sifat Hossain
+📍 Branch: Savar Branch
+
+City Bank
+Account Number: 2304720425001
+
+Islami Bank Bangladesh PLC
+Account Number: 20501300207614900
+
+Mutual Trust Bank (MTB)
+Account Number: 1311004074345
+
+Dutch-Bangla Bank PLC (DBBL)
+Account Number: 1371580497850
+
+━━━━━━━━━━━━━━
+✅ পেমেন্ট সম্পন্ন করে Transaction ID / Screenshot আমাদের পাঠিয়ে দিন।
+
+ধন্যবাদ আমাদের সঙ্গে থাকার জন্য। ❤️`;
+  }
+  async function loadInvoiceDefaults() {
+    const { data, error } = await client.from('site_settings').select('settings').eq('id', 1).maybeSingle();
+    if (error) throw error;
+    $('invoiceDollarRate').value = data?.settings?.dollarRate ?? 150;
+    $('invoiceMobileBankingNumber').value = data?.settings?.invoiceMobileBankingNumber || '01648883782';
+    updateInvoiceTotals();
+  }
   function dhakaDateParts(date = new Date()) {
     return Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
     }).formatToParts(date).map(part => [part.type, part.value]));
   }
+
+  ['invoiceDailyBudget', 'invoiceDuration', 'invoiceDollarRate'].forEach(id => {
+    $(id).addEventListener('input', updateInvoiceTotals);
+  });
+  invoiceForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const feedback = $('invoiceStatus');
+    const submit = $('invoiceGenerate');
+    const dailyBudget = Number($('invoiceDailyBudget').value);
+    const duration = Number($('invoiceDuration').value);
+    const rate = Number($('invoiceDollarRate').value);
+    const mobileNumber = $('invoiceMobileBankingNumber').value.trim();
+    const mobileDigits = mobileNumber.replace(/\D/g, '');
+    if (!Number.isFinite(dailyBudget) || dailyBudget <= 0 ||
+        !Number.isInteger(duration) || duration < 1 ||
+        !Number.isFinite(rate) || rate < 1) {
+      feedback.textContent = 'Enter a valid daily budget, duration, and dollar rate.';
+      feedback.classList.add('is-error');
+      return;
+    }
+    if (mobileDigits.length < 8 || mobileDigits.length > 15) {
+      feedback.textContent = 'Enter a mobile banking number with 8 to 15 digits.';
+      feedback.classList.add('is-error');
+      $('invoiceMobileBankingNumber').focus();
+      return;
+    }
+    submit.disabled = true;
+    feedback.classList.remove('is-error');
+    feedback.textContent = 'Saving defaults and generating invoice…';
+    try {
+      const { data, error: readError } = await client.from('site_settings').select('settings').eq('id', 1).maybeSingle();
+      if (readError) throw readError;
+      const settings = {
+        ...(data?.settings || {}),
+        dollarRate: String(rate),
+        invoiceMobileBankingNumber: mobileNumber
+      };
+      const { error } = await client.from('site_settings').upsert({ id: 1, settings }, { onConflict: 'id' });
+      if (error) throw error;
+      $('invoiceMessage').textContent = buildInvoiceMessage({ dailyBudget, duration, rate, mobileNumber });
+      $('invoicePreview').hidden = false;
+      updateInvoiceTotals();
+      feedback.textContent = 'Invoice generated. Dollar Rate and mobile banking number saved as defaults.';
+    } catch (error) {
+      feedback.textContent = error.message || 'Could not save invoice defaults.';
+      feedback.classList.add('is-error');
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  $('copyInvoice').addEventListener('click', async () => {
+    const feedback = $('invoiceStatus');
+    try {
+      await navigator.clipboard.writeText($('invoiceMessage').textContent);
+      feedback.textContent = 'Invoice copied to clipboard.';
+      feedback.classList.remove('is-error');
+    } catch {
+      feedback.textContent = 'Could not access the clipboard. Check browser permissions and try again.';
+      feedback.classList.add('is-error');
+    }
+  });
 
   const orderStatuses = [
     { value: 'pending', label: 'Pending' },
@@ -139,6 +266,151 @@
       }
     });
   }
+
+  function renderCustomScheduledMessage(scheduled) {
+    const item = document.createElement('article');
+    item.className = 'scheduled-message-item';
+    const attempted = Number(scheduled.attempt_count || 0);
+    const status = scheduled.cancelled_at ? 'cancelled' : scheduled.sent_at ? 'completed' : 'scheduled';
+    const state = status === 'completed' ? 'Sent' : status === 'cancelled' ? 'Cancelled' :
+      attempted >= 5 ? 'Delivery failed after five attempts.' :
+      scheduled.request_id ? 'Sending to Make…' :
+      attempted ? `Delivery retry ${attempted} of 5 is pending.` : 'Scheduled';
+    addText(item, 'h3', scheduled.title || 'Custom message', 'scheduled-message-title');
+    addText(item, 'p', `${state} · ${formatDate(scheduled.scheduled_at)} · ${scheduled.recipient_phone}`, 'scheduled-message-date');
+    addText(item, 'p', scheduled.message, 'scheduled-message-preview');
+    if (status === 'scheduled' && attempted === 0 && !scheduled.request_id) {
+      const cancelButton = addText(item, 'button', 'Cancel', 'button ghost scheduled-message-cancel');
+      cancelButton.type = 'button';
+      cancelButton.addEventListener('click', async () => {
+        if (!window.confirm(`Cancel the scheduled message to ${scheduled.recipient_phone}?`)) return;
+        cancelButton.disabled = true;
+        try {
+          const { error } = await client.rpc('admin_cancel_custom_scheduled_message', { p_message_id: scheduled.id });
+          if (error) throw error;
+          await loadCustomScheduledMessages();
+        } catch (error) {
+          cancelButton.disabled = false;
+          window.alert(error.message || 'Could not cancel this scheduled message.');
+        }
+      });
+    }
+    customScheduleList.append(item);
+  }
+
+  async function loadCustomScheduledMessages() {
+    const { data, error } = await client.from('custom_scheduled_messages')
+      .select('id, title, recipient_phone, scheduled_at, message, attempt_count, request_id, sent_at, cancelled_at')
+      .order('scheduled_at', { ascending: true });
+    if (error) throw error;
+    customScheduledMessages = data || [];
+    renderCustomScheduledMessages();
+  }
+
+  function renderCustomScheduledMessages() {
+    const counts = { scheduled: 0, completed: 0, cancelled: 0 };
+    customScheduledMessages.forEach(message => {
+      const state = message.cancelled_at ? 'cancelled' : message.sent_at ? 'completed' : 'scheduled';
+      counts[state]++;
+    });
+    customScheduleTabs.querySelectorAll('[data-message-status]').forEach(tab => {
+      const state = tab.dataset.messageStatus;
+      tab.querySelector('span').textContent = String(counts[state]);
+      tab.classList.toggle('is-active', state === activeCustomMessageStatus);
+      tab.setAttribute('aria-selected', String(state === activeCustomMessageStatus));
+    });
+    customScheduleList.replaceChildren();
+    const messages = customScheduledMessages.filter(message => {
+      const state = message.cancelled_at ? 'cancelled' : message.sent_at ? 'completed' : 'scheduled';
+      return state === activeCustomMessageStatus;
+    });
+    if (!messages.length) {
+      const labels = { scheduled: 'No messages are scheduled.', completed: 'No completed messages yet.', cancelled: 'No cancelled messages.' };
+      addText(customScheduleList, 'p', labels[activeCustomMessageStatus], 'scheduled-message-empty');
+      return;
+    }
+    messages.forEach(renderCustomScheduledMessage);
+  }
+
+  function setCustomScheduleDateMinimum() {
+    const parts = dhakaDateParts();
+    const date = `${parts.year}-${parts.month}-${parts.day}`;
+    $('customScheduleDate').min = date;
+    if (!$('customScheduleDate').value) $('customScheduleDate').value = date;
+  }
+
+  customScheduleForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const submit = $('customScheduleSubmit');
+    const feedback = $('customScheduleStatus');
+    const date = $('customScheduleDate').value;
+    const time = $('customScheduleTime').value;
+    const title = $('customScheduleTitleInput').value.trim();
+    const phone = $('customSchedulePhone').value.trim();
+    const message = $('customScheduleMessage').value.trim();
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 8 || digits.length > 15) {
+      feedback.textContent = 'Enter a WhatsApp number with 8 to 15 digits.';
+      feedback.classList.add('is-error');
+      return;
+    }
+    submit.disabled = true;
+    feedback.textContent = 'Scheduling…';
+    feedback.classList.remove('is-error');
+    try {
+      const { error } = await client.rpc('admin_schedule_custom_message', {
+        p_recipient_phone: phone,
+        p_send_at_local: `${date} ${time}:00`,
+        p_title: title,
+        p_message: message
+      });
+      if (error) throw error;
+      customScheduleForm.reset();
+      setCustomScheduleDateMinimum();
+      activeCustomMessageStatus = 'scheduled';
+      await loadCustomScheduledMessages();
+      feedback.textContent = 'Message scheduled successfully.';
+    } catch (error) {
+      feedback.textContent = error.message || 'Could not schedule this message. Check the SQL setup.';
+      feedback.classList.add('is-error');
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  customScheduleTabs.addEventListener('click', event => {
+    const tab = event.target.closest('[data-message-status]');
+    if (!tab) return;
+    activeCustomMessageStatus = tab.dataset.messageStatus;
+    renderCustomScheduledMessages();
+    loadCustomScheduledMessages().catch(error => console.error('Could not refresh custom messages.', error));
+  });
+  $('openInvoice').addEventListener('click', () => {
+    orderManagementView.hidden = true;
+    customScheduleView.hidden = true;
+    invoiceView.hidden = false;
+    $('invoiceDailyBudget').focus();
+  });
+  $('backToOrdersFromInvoice').addEventListener('click', () => {
+    invoiceView.hidden = true;
+    orderManagementView.hidden = false;
+    $('openInvoice').focus();
+  });
+  $('openCustomMessage').addEventListener('click', async () => {
+    orderManagementView.hidden = true;
+    invoiceView.hidden = true;
+    customScheduleView.hidden = false;
+    await loadCustomScheduledMessages().catch(error => {
+      customScheduleList.replaceChildren();
+      addText(customScheduleList, 'p', `Could not load scheduled messages: ${error.message || 'Check the SQL setup.'}`, 'scheduled-message-empty');
+    });
+    $('customScheduleDate').focus();
+  });
+  $('backToOrders').addEventListener('click', () => {
+    customScheduleView.hidden = true;
+    orderManagementView.hidden = false;
+    $('openCustomMessage').focus();
+  });
+  setCustomScheduleDateMinimum();
 
   async function submitOrderUpdateWithMessage({ order, customerPhone = order.customer_phone, adWhatsapp = order.ad_whatsapp, details = order.details, message, status: nextStatus = null }) {
     return client.rpc('admin_update_order', {
@@ -887,7 +1159,7 @@ https://smmcaptain.xyz/track
       setStatus(`Order ${orderPendingEdit.order.order_number} updated. WhatsApp message queued for the customer.`);
     } catch (error) {
       console.error('Could not update order details.', error);
-      editError.textContent = error.message || 'Could not save order changes. Check that supabase/order_edit_setup.sql has been installed.';
+      editError.textContent = error.message || 'Could not save order changes. Check that supabase/smmcaptain.sql has been installed.';
       editError.hidden = false;
       saveEditButton.disabled = false;
       saveEditButton.textContent = 'Save changes';
@@ -917,6 +1189,19 @@ https://smmcaptain.xyz/track
         return;
       }
       adminEmail = session.user.email || '';
+      try {
+        await loadInvoiceDefaults();
+      } catch (error) {
+        $('invoiceStatus').textContent = `Could not load saved invoice defaults: ${error.message || 'Check the admin settings.'}`;
+        $('invoiceStatus').classList.add('is-error');
+      }
+      try {
+        await loadCustomScheduledMessages();
+      } catch (error) {
+        console.error('Could not load custom scheduled messages.', error);
+        customScheduleList.replaceChildren();
+        addText(customScheduleList, 'p', `Could not load scheduled messages: ${error.message || 'Check the SQL setup.'}`, 'scheduled-message-empty');
+      }
       const { data, error } = await client.from('orders').select('*').eq('payment_status', 'paid').order('created_at', { ascending: false }).limit(100);
       if (error) throw error;
       if (!data.length) {
@@ -1022,7 +1307,7 @@ https://smmcaptain.xyz/track
       console.error('Could not create offline order.', error);
       offlineError.textContent = error.message || 'Could not create the offline order.';
       if (error.message?.includes('admin_create_offline_order')) {
-        offlineError.textContent = 'Offline order setup is not installed yet. Run the full supabase/setup.sql file in the Supabase SQL Editor.';
+        offlineError.textContent = 'Offline order setup is not installed yet. Run supabase/smmcaptain.sql in the Supabase SQL Editor.';
       }
       offlineError.hidden = false;
       saveOfflineButton.disabled = false;
@@ -1043,5 +1328,10 @@ https://smmcaptain.xyz/track
     });
     refreshBudgetSummary().catch(error => console.error('Could not refresh the ad budget summary.', error));
   }, 30000);
+  window.setInterval(() => {
+    if (!customScheduleView.hidden) {
+      loadCustomScheduledMessages().catch(error => console.error('Could not refresh custom messages.', error));
+    }
+  }, 15000);
   loadOrders();
 })();

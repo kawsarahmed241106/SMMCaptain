@@ -6,12 +6,12 @@
   <meta name="theme-color" content="#101827">
   <link rel="icon" type="image/svg+xml" href="../favicon.svg">
   <title>Campaign orders | SMMCaptain Admin</title>
-  <link rel="stylesheet" href="style.css?v=20261025-1">
-  <link rel="stylesheet" href="orders.css?v=20261130-3">
+  <link rel="stylesheet" href="style.css?v=20261201-2">
+  <link rel="stylesheet" href="orders.css?v=20261201-3">
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="../supabase-config.js"></script>
   <script src="../brand-logo.js?v=20261028-2" defer></script>
-  <script src="orders.js?v=20261130-5" defer></script>
+  <script src="orders.js?v=20261201-6" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -21,9 +21,12 @@
       <a class="site-link" href="../index.html" target="_blank" rel="noopener">View website ↗</a>
     </header>
     <section class="orders-page">
+      <section id="orderManagementView">
       <div class="page-heading">
         <div><p class="eyebrow">ORDER MANAGEMENT</p><h1>Campaign orders</h1><p class="muted">Review customer details and submitted campaign settings.</p></div>
         <div class="orders-heading-actions">
+          <button class="button ghost" type="button" id="openInvoice">Invoice</button>
+          <button class="button ghost" type="button" id="openCustomMessage">Custom Message</button>
           <button class="button primary" type="button" id="openOfflineOrder">Add offline order</button>
           <button class="button ghost" type="button" id="refreshOrders">Refresh</button>
         </div>
@@ -43,6 +46,58 @@
       <nav class="order-status-nav" id="ordersStatusNav" role="tablist" aria-label="Filter orders by status"></nav>
       <div class="orders-list" id="ordersList"></div>
       <p class="orders-footer" id="ordersFooter"></p>
+      </section>
+      <section class="invoice-view" id="invoiceView" aria-labelledby="orderInvoiceTitle" hidden>
+        <div class="custom-schedule-view-heading">
+          <div><p class="eyebrow">PAYMENT TOOLS</p><h1 id="orderInvoiceTitle">Invoice</h1></div>
+          <button class="button ghost" type="button" id="backToOrdersFromInvoice">Back to Orders</button>
+        </div>
+        <section class="panel invoice-panel">
+          <div class="panel-heading"><span class="step">৳</span><div><h2>Invoice Make</h2><p>Generate and copy a Bengali payment invoice. Dollar Rate and mobile banking number are saved as defaults.</p></div></div>
+          <form id="invoiceForm">
+            <div class="fields two-col invoice-fields">
+              <div class="field"><label for="invoiceDailyBudget">Daily Boost Budget ($)</label><input id="invoiceDailyBudget" type="number" min="0.01" max="1000000" step="0.01" required placeholder="2"></div>
+              <div class="field"><label for="invoiceDuration">Duration (Days)</label><input id="invoiceDuration" type="number" min="1" max="3650" step="1" required placeholder="5"></div>
+              <div class="field"><label for="invoiceDollarRate">Dollar Rate (৳)</label><input id="invoiceDollarRate" type="number" min="1" max="100000" step="0.01" required value="150"></div>
+              <div class="field"><label for="invoiceMobileBankingNumber">Mobile Banking Number</label><input id="invoiceMobileBankingNumber" type="tel" inputmode="tel" maxlength="24" required value="01648883782"></div>
+              <div class="field"><label for="invoiceTotalBudget">Total Budget ($)</label><input id="invoiceTotalBudget" type="text" readonly value="$0"></div>
+              <div class="field"><label for="invoiceTotalPayable">Total Payable (৳)</label><input id="invoiceTotalPayable" type="text" readonly value="৳0"></div>
+            </div>
+            <p class="invoice-status" id="invoiceStatus" role="status" aria-live="polite"></p>
+            <button class="button primary invoice-generate" id="invoiceGenerate" type="submit">Invoice Generate</button>
+          </form>
+          <section class="invoice-preview" id="invoicePreview" aria-labelledby="invoicePreviewTitle" hidden>
+            <div class="invoice-preview-heading"><div><p class="eyebrow">CUSTOMER MESSAGE</p><h3 id="invoicePreviewTitle">Payment invoice</h3></div><button class="button primary" type="button" id="copyInvoice">Copy</button></div>
+            <pre id="invoiceMessage"></pre>
+          </section>
+        </section>
+      </section>
+      <section class="custom-schedule-view" id="customScheduleView" aria-labelledby="customScheduleTitle" hidden>
+        <div class="custom-schedule-view-heading">
+          <div><p class="eyebrow">WHATSAPP MESSAGING</p><h1 id="customScheduleTitle">Custom Message</h1></div>
+          <button class="button ghost" type="button" id="backToOrders">Back to Orders</button>
+        </div>
+        <section class="custom-schedule-panel">
+        <div class="custom-schedule-heading">
+          <div><p class="eyebrow">WHATSAPP MESSAGING</p><h2>Schedule a message</h2><p>Send a message to any WhatsApp number at a chosen Bangladesh date and time.</p></div>
+        </div>
+        <form id="customScheduleForm" class="custom-schedule-form">
+          <label class="custom-schedule-message">Title<input id="customScheduleTitleInput" type="text" maxlength="120" required placeholder="Who is this for and what is it about?"></label>
+          <label>Date<input id="customScheduleDate" type="date" required></label>
+          <label>Time (Bangladesh)<input id="customScheduleTime" type="time" required></label>
+          <label>WhatsApp number<input id="customSchedulePhone" type="tel" inputmode="tel" maxlength="24" placeholder="+8801XXXXXXXXX" required></label>
+          <label class="custom-schedule-message">Message<textarea id="customScheduleMessage" rows="4" maxlength="2000" required placeholder="Type the WhatsApp message"></textarea></label>
+          <p class="custom-schedule-status" id="customScheduleStatus" role="status" aria-live="polite"></p>
+          <button class="button primary" id="customScheduleSubmit" type="submit">Schedule message</button>
+        </form>
+        <nav class="custom-schedule-tabs" id="customScheduleTabs" role="tablist" aria-label="Filter custom messages">
+          <button class="custom-schedule-tab is-active" type="button" role="tab" aria-selected="true" data-message-status="scheduled">Scheduled <span>0</span></button>
+          <button class="custom-schedule-tab" type="button" role="tab" aria-selected="false" data-message-status="completed">Completed <span>0</span></button>
+          <button class="custom-schedule-tab" type="button" role="tab" aria-selected="false" data-message-status="cancelled">Cancelled <span>0</span></button>
+        </nav>
+        <div class="custom-schedule-list" id="customScheduleList"><p class="scheduled-message-empty">Loading scheduled messages…</p></div>
+        </section>
+      </section>
     </section>
   </main>
   <dialog class="offline-order-dialog" id="offlineOrderDialog" aria-labelledby="offlineOrderTitle">
