@@ -60,7 +60,7 @@ Filter: `event` equals `processing_started`.
 
 ### Expiry reminder
 
-Filter: `event` equals `expiry_reminder`. Every order receives its reminder six hours before completion. The payload's `message` already contains the target video link when the order has one.
+Filter: `event` equals `expiry_reminder`. Orders longer than one day receive their reminder 24 hours before completion; one-day orders receive theirs six hours before completion. The payload's `message` contains the corresponding Bengali reminder and website/video guide links.
 
 ```json
 {
