@@ -7,11 +7,11 @@
   <link rel="icon" type="image/svg+xml" href="../favicon.svg">
   <title>Campaign orders | SMMCaptain Admin</title>
   <link rel="stylesheet" href="style.css?v=20261025-1">
-  <link rel="stylesheet" href="orders.css?v=20261108-10">
+  <link rel="stylesheet" href="orders.css?v=20261130-2">
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="../supabase-config.js"></script>
   <script src="../brand-logo.js?v=20261028-2" defer></script>
-  <script src="orders.js?v=20261108-13" defer></script>
+  <script src="orders.js?v=20261130-4" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -29,6 +29,17 @@
         </div>
       </div>
       <div class="notice" id="ordersStatus" role="status">Checking admin access…</div>
+      <section class="order-budget-summary" id="orderBudgetSummary" aria-live="polite" hidden>
+        <div><span>Pending ad budget</span><strong id="pendingAdBudget">$0.00</strong></div>
+        <div><span>Processing remaining balance</span><strong id="processingRemainingBalance">$0.00</strong></div>
+        <div class="order-budget-total"><span>Total available ad budget</span><strong id="totalAvailableAdBudget">$0.00</strong></div>
+      </section>
+      <form class="order-search" id="orderSearchForm" role="search">
+        <label for="orderSearchInput">Find an order</label>
+        <input id="orderSearchInput" type="search" autocomplete="off" placeholder="WhatsApp number or Order ID" aria-label="Search by WhatsApp number or Order ID">
+        <button class="button primary" type="submit" id="searchOrdersButton">Search</button>
+        <button class="button ghost" type="button" id="clearOrderSearch">Clear</button>
+      </form>
       <nav class="order-status-nav" id="ordersStatusNav" role="tablist" aria-label="Filter orders by status"></nav>
       <div class="orders-list" id="ordersList"></div>
       <p class="orders-footer" id="ordersFooter"></p>
@@ -43,14 +54,14 @@
       <input id="offlineCustomerName" name="customer_name" type="text" maxlength="120" autocomplete="name" placeholder="Customer name">
       <label for="offlineCustomerPhone">Customer WhatsApp number *</label>
       <input id="offlineCustomerPhone" name="customer_phone" type="tel" inputmode="tel" maxlength="24" autocomplete="tel" placeholder="+8801XXXXXXXXX" required>
-      <label for="offlineOrderDescription">Order details *</label>
-      <textarea id="offlineOrderDescription" name="order_description" rows="4" maxlength="2000" placeholder="Briefly describe the service or order" required></textarea>
+      <label for="offlineOrderDescription">Order details</label>
+      <textarea id="offlineOrderDescription" name="order_description" rows="4" maxlength="2000" placeholder="Briefly describe the service or order"></textarea>
       <label for="offlineFacebookVideo">Facebook video link *</label>
       <input id="offlineFacebookVideo" name="facebook_video_link" type="url" inputmode="url" maxlength="2000" placeholder="https://www.facebook.com/..." required>
       <label for="offlineOrderDays">Duration (days) *</label>
       <input id="offlineOrderDays" name="duration_days" type="number" min="1" max="365" value="1" required>
       <label for="offlineDailyBudget">Daily boost budget (USD) *</label>
-      <input id="offlineDailyBudget" name="daily_budget_usd" type="number" min="2" max="1000" step="0.01" value="2" required>
+      <input id="offlineDailyBudget" name="daily_budget_usd" type="number" max="1000" step="0.01" value="2" required>
       <p class="offline-budget-total" aria-live="polite">Total ad budget: <strong id="offlineTotalBudget">$2.00</strong></p>
       <fieldset class="offline-notification-options">
         <legend>Automatic WhatsApp messages</legend>

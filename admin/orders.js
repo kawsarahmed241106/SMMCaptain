@@ -5,6 +5,10 @@
   const status = $('ordersStatus');
   const list = $('ordersList');
   const statusNav = $('ordersStatusNav');
+  const budgetSummary = $('orderBudgetSummary');
+  const orderSearchForm = $('orderSearchForm');
+  const orderSearchInput = $('orderSearchInput');
+  const searchOrdersButton = $('searchOrdersButton');
   const deleteDialog = $('deleteOrderDialog');
   const deleteForm = $('deleteOrderForm');
   const deletePassword = $('deleteOrderPassword');
@@ -42,6 +46,12 @@
   const formatDate = value => new Intl.DateTimeFormat('en-GB', {
     dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Dhaka'
   }).format(new Date(value)) + ' (Bangladesh time)';
+  function dhakaDateParts(date = new Date()) {
+    return Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }).formatToParts(date).map(part => [part.type, part.value]));
+  }
 
   const orderStatuses = [
     { value: 'pending', label: 'Pending' },
@@ -51,6 +61,84 @@
     { value: 'cancelled', label: 'Cancelled' }
   ];
   const normaliseStatus = value => value === 'new' ? 'pending' : value;
+  const formatUsd = value => `$${Number(value || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  function getRemainingBalance(order, now = Date.now()) {
+    const dailyBudget = Number(order.details?.dailyBudgetUsd);
+    const days = Number(order.details?.days);
+    const startedAt = order.processing_started_at ? new Date(order.processing_started_at).getTime() : now;
+    if (order.status !== 'processing' || !Number.isFinite(dailyBudget) || dailyBudget < 0 ||
+        !Number.isInteger(days) || days < 1 || !Number.isFinite(startedAt)) return null;
+    const totalBudget = dailyBudget * days;
+    const elapsedDays = Math.max(0, Math.floor((now - startedAt) / 86400000));
+    return Math.max(0, totalBudget - dailyBudget * Math.min(days, elapsedDays));
+  }
+
+  async function refreshBudgetSummary() {
+    const { data, error } = await client.rpc('admin_order_budget_summary');
+    if (error) throw error;
+    const summary = Array.isArray(data) ? data[0] : data;
+    const pending = Number(summary?.pending_ad_budget || 0);
+    const processing = Number(summary?.processing_remaining_balance || 0);
+    $('pendingAdBudget').textContent = formatUsd(pending);
+    $('processingRemainingBalance').textContent = formatUsd(processing);
+    $('totalAvailableAdBudget').textContent = formatUsd(pending + processing);
+    budgetSummary.hidden = false;
+  }
+
+  function renderScheduledMessage(list, scheduled) {
+    list.querySelector('.scheduled-message-empty')?.remove();
+    const item = document.createElement('article');
+    item.className = 'scheduled-message-item';
+    item.dataset.scheduledMessageId = scheduled.id;
+    const attempted = Number(scheduled.attempt_count || 0);
+    const state = attempted >= 5 ? 'Delivery failed after five attempts.' :
+      scheduled.request_id ? 'Sending to Make…' :
+      attempted ? `Delivery retry ${attempted} of 5 is pending.` : 'Scheduled';
+    addText(item, 'p', `${state} · ${formatDate(scheduled.scheduled_at)}`, 'scheduled-message-date');
+    addText(item, 'p', scheduled.message, 'scheduled-message-preview');
+    if (attempted === 0 && !scheduled.request_id) {
+      const cancelButton = addText(item, 'button', 'Cancel schedule', 'button ghost scheduled-message-cancel');
+      cancelButton.type = 'button';
+      cancelButton.addEventListener('click', async () => {
+        if (!window.confirm(`Cancel the scheduled message for ${scheduled.order_number || 'this order'}?`)) return;
+        cancelButton.disabled = true;
+        try {
+          const { error } = await client.rpc('admin_cancel_scheduled_order_message', { p_message_id: scheduled.id });
+          if (error) throw error;
+          item.remove();
+          if (!list.querySelector('.scheduled-message-item')) {
+            addText(list, 'p', 'No custom messages are scheduled for this order.', 'scheduled-message-empty');
+          }
+        } catch (error) {
+          console.error('Could not cancel scheduled order message.', error);
+          cancelButton.disabled = false;
+          window.alert(error.message || 'Could not cancel this scheduled message.');
+        }
+      });
+    }
+    list.append(item);
+  }
+
+  async function loadScheduledMessages(orders) {
+    const cardsById = new Map(Array.from(document.querySelectorAll('.order-card'), card => [card._smmOrder?.id, card]));
+    const orderIds = orders.map(order => order.id);
+    if (!orderIds.length) return;
+    const { data, error } = await client.from('scheduled_order_messages')
+      .select('id, order_id, scheduled_at, message, attempt_count, request_id, last_error')
+      .in('order_id', orderIds)
+      .is('sent_at', null)
+      .is('cancelled_at', null)
+      .order('scheduled_at', { ascending: true });
+    if (error) throw error;
+    data.forEach(scheduled => {
+      const card = cardsById.get(scheduled.order_id);
+      if (card?._smmScheduledList) {
+        scheduled.order_number = card._smmOrder.order_number;
+        renderScheduledMessage(card._smmScheduledList, scheduled);
+      }
+    });
+  }
 
   async function submitOrderUpdateWithMessage({ order, customerPhone = order.customer_phone, adWhatsapp = order.ad_whatsapp, details = order.details, message, status: nextStatus = null }) {
     return client.rpc('admin_update_order', {
@@ -84,6 +172,10 @@
       ['Expected completion', order.status === 'partial' ? null : order.completion_at],
       ['Completed', order.completed_at]
     ].filter(([, value]) => value);
+    if (order.status === 'processing') {
+      const remaining = getRemainingBalance(order);
+      if (remaining !== null) items.push(['Remaining balance', formatUsd(remaining)]);
+    }
     if (!items.length) {
       section.hidden = true;
       return;
@@ -91,7 +183,7 @@
     section.hidden = false;
     items.forEach(([label, value]) => {
       const row = document.createElement('p');
-      row.textContent = `${label}: ${formatDate(value)}`;
+      row.textContent = `${label}: ${label === 'Remaining balance' ? value : formatDate(value)}`;
       section.append(row);
     });
   }
@@ -173,6 +265,74 @@
       list.append(section);
       orderGroups.set(item.value, { section, tab, label: item.label, count, orders });
     });
+  }
+
+  function normalisePhoneSearch(value) {
+    let digits = value.replace(/\D/g, '');
+    if (value.trim().startsWith('00')) digits = digits.slice(2);
+    else if (digits.startsWith('0')) digits = `880${digits.slice(1)}`;
+    else if (!digits.startsWith('880') && digits.length <= 10) digits = `880${digits}`;
+    return digits;
+  }
+
+  async function searchOrders(value) {
+    const query = value.trim();
+    if (!query) {
+      setStatus('Enter a WhatsApp number or Order ID to search.', true);
+      orderSearchInput.focus();
+      return;
+    }
+    searchOrdersButton.disabled = true;
+    $('refreshOrders').disabled = true;
+    list.replaceChildren();
+    statusNav.replaceChildren();
+    $('ordersFooter').textContent = '';
+    setStatus('Searching orders…');
+    try {
+      const { data: { session }, error: sessionError } = await client.auth.getSession();
+      if (sessionError) throw sessionError;
+      if (!session) {
+        window.location.replace('index.html?next=orders.html');
+        return;
+      }
+
+      let request;
+      if (/^SC-/i.test(query)) {
+        request = client.from('orders').select('*').eq('payment_status', 'paid').eq('order_number', query.toUpperCase()).limit(1);
+      } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(query)) {
+        request = client.from('orders').select('*').eq('payment_status', 'paid').eq('id', query).limit(1);
+      } else {
+        const phone = normalisePhoneSearch(query);
+        if (!/^[1-9][0-9]{7,14}$/.test(phone)) throw new Error('Enter a valid WhatsApp number or an Order ID such as SC-20261130-1041.');
+        request = client.from('orders').select('*').eq('payment_status', 'paid').eq('customer_phone', `+${phone}`).order('created_at', { ascending: false }).limit(100);
+      }
+      const { data, error } = await request;
+      if (error) throw error;
+      if (!data.length) {
+        setStatus('No matching orders were found.');
+        $('ordersFooter').textContent = '';
+        return;
+      }
+      setStatus('');
+      createOrderGroups();
+      data.forEach(order => moveOrderToStatusGroup(renderOrder(order), order.status, false));
+      try {
+        await loadScheduledMessages(data);
+      } catch (error) {
+        console.error('Could not load scheduled messages.', error);
+        setStatus(`Orders loaded, but scheduled messages could not be loaded: ${error.message || 'Check the SQL setup.'}`, true);
+      }
+      const firstNonEmpty = Array.from(orderGroups.entries()).find(([, group]) => Number(group.count.textContent) > 0);
+      activateOrderStatus(firstNonEmpty?.[0] || orderStatuses[0].value);
+      $('ordersFooter').textContent = `Found ${data.length} matching order${data.length === 1 ? '' : 's'}.`;
+    } catch (error) {
+      console.error('Could not search campaign orders.', error);
+      setStatus(error.message || 'Could not search orders.', true);
+      $('ordersFooter').textContent = '';
+    } finally {
+      searchOrdersButton.disabled = false;
+      $('refreshOrders').disabled = false;
+    }
   }
 
   const displayValue = value => {
@@ -328,6 +488,7 @@
   function renderOrder(order) {
     const card = document.createElement('article');
     card.className = 'order-card';
+    card._smmOrder = order;
     const head = document.createElement('div');
     head.className = 'order-head';
     const heading = document.createElement('div');
@@ -435,6 +596,7 @@ https://smmcaptain.xyz/
         updateStatusBadge(badge, nextStatus);
         renderOrderTimer(card, order);
         moveOrderToStatusGroup(card, nextStatus);
+        await refreshBudgetSummary();
         saveMessage.textContent = 'Status saved';
       } catch (error) {
         console.error(`Could not update ${order.order_number}.`, error);
@@ -517,6 +679,94 @@ https://smmcaptain.xyz/
     addText(contact, 'p', `Contact WhatsApp: ${order.customer_phone}`);
     if (order.ad_whatsapp) addText(contact, 'p', `Message recipient WhatsApp: ${order.ad_whatsapp}`);
     card.append(contact);
+
+    const schedulePanel = document.createElement('details');
+    schedulePanel.className = 'scheduled-message-panel';
+    const scheduleSummary = document.createElement('summary');
+    scheduleSummary.textContent = 'Schedule a custom WhatsApp message';
+    schedulePanel.append(scheduleSummary);
+    const scheduleContent = document.createElement('div');
+    scheduleContent.className = 'scheduled-message-content';
+    const scheduleForm = document.createElement('form');
+    scheduleForm.className = 'scheduled-message-form';
+    const schedulePrefix = `schedule-${order.id}`;
+    const dhakaToday = dhakaDateParts();
+    const dateField = document.createElement('div');
+    dateField.className = 'scheduled-message-field';
+    const dateLabel = document.createElement('label');
+    dateLabel.textContent = 'Date (Dhaka, UTC+06:00)';
+    dateLabel.htmlFor = `${schedulePrefix}-date`;
+    const dateInput = document.createElement('input');
+    dateInput.type = 'date';
+    dateInput.id = `${schedulePrefix}-date`;
+    dateInput.required = true;
+    dateInput.min = `${dhakaToday.year}-${dhakaToday.month}-${dhakaToday.day}`;
+    dateField.append(dateLabel, dateInput);
+    const timeField = document.createElement('div');
+    timeField.className = 'scheduled-message-field';
+    const timeLabel = document.createElement('label');
+    timeLabel.textContent = 'Time (Dhaka, UTC+06:00)';
+    timeLabel.htmlFor = `${schedulePrefix}-time`;
+    const timeInput = document.createElement('input');
+    timeInput.type = 'time';
+    timeInput.id = `${schedulePrefix}-time`;
+    timeInput.step = '60';
+    timeInput.required = true;
+    timeField.append(timeLabel, timeInput);
+    const messageField = document.createElement('div');
+    messageField.className = 'scheduled-message-field scheduled-message-field-full';
+    const messageLabel = document.createElement('label');
+    messageLabel.textContent = 'Custom message';
+    messageLabel.htmlFor = `${schedulePrefix}-message`;
+    const messageInput = document.createElement('textarea');
+    messageInput.id = `${schedulePrefix}-message`;
+    messageInput.rows = 4;
+    messageInput.maxLength = 2000;
+    messageInput.required = true;
+    messageInput.placeholder = 'Write the WhatsApp message to send to this customer';
+    messageField.append(messageLabel, messageInput);
+    const scheduleButton = document.createElement('button');
+    scheduleButton.textContent = 'Schedule message';
+    scheduleButton.className = 'button primary';
+    scheduleButton.type = 'submit';
+    const scheduleStatus = document.createElement('p');
+    scheduleStatus.className = 'scheduled-message-form-status';
+    scheduleStatus.setAttribute('role', 'status');
+    const scheduledList = document.createElement('div');
+    scheduledList.className = 'scheduled-message-list';
+    addText(scheduledList, 'p', 'No custom messages are scheduled for this order.', 'scheduled-message-empty');
+    card._smmScheduledList = scheduledList;
+    addText(scheduleContent, 'p', `WhatsApp recipient: ${order.customer_phone}`, 'scheduled-message-recipient');
+    scheduleForm.append(dateField, timeField, messageField, scheduleButton, scheduleStatus);
+    scheduleForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      const sendAtLocal = `${dateInput.value}T${timeInput.value}`;
+      scheduleButton.disabled = true;
+      scheduleStatus.textContent = 'Saving scheduled message…';
+      scheduleStatus.classList.remove('is-error');
+      try {
+        const { data, error } = await client.rpc('admin_schedule_order_message', {
+          p_order_id: order.id,
+          p_send_at_local: sendAtLocal,
+          p_message: messageInput.value.trim()
+        });
+        if (error) throw error;
+        const scheduled = Array.isArray(data) ? data[0] : data;
+        scheduled.order_number = order.order_number;
+        renderScheduledMessage(scheduledList, scheduled);
+        scheduleStatus.textContent = `Message scheduled for ${formatDate(scheduled.scheduled_at)}.`;
+        messageInput.value = '';
+      } catch (error) {
+        console.error(`Could not schedule a message for ${order.order_number}.`, error);
+        scheduleStatus.textContent = error.message || 'Could not schedule this message.';
+        scheduleStatus.classList.add('is-error');
+      } finally {
+        scheduleButton.disabled = false;
+      }
+    });
+    scheduleContent.append(scheduleForm, scheduledList);
+    schedulePanel.append(scheduleContent);
+    card.append(schedulePanel);
 
     const details = document.createElement('details');
     const summary = document.createElement('summary');
@@ -636,6 +886,7 @@ https://smmcaptain.xyz/track
   });
 
   async function loadOrders() {
+    orderSearchInput.value = '';
     $('refreshOrders').disabled = true;
     list.replaceChildren();
     $('ordersFooter').textContent = '';
@@ -660,12 +911,20 @@ https://smmcaptain.xyz/track
       const { data, error } = await client.from('orders').select('*').eq('payment_status', 'paid').order('created_at', { ascending: false }).limit(100);
       if (error) throw error;
       if (!data.length) {
+        await refreshBudgetSummary();
         setStatus('No orders have been submitted yet.');
         return;
       }
+      await refreshBudgetSummary();
       setStatus('');
       createOrderGroups();
       data.forEach(order => moveOrderToStatusGroup(renderOrder(order), order.status, false));
+      try {
+        await loadScheduledMessages(data);
+      } catch (error) {
+        console.error('Could not load scheduled messages.', error);
+        setStatus(`Orders loaded, but scheduled messages could not be loaded: ${error.message || 'Check the SQL setup.'}`, true);
+      }
       const firstNonEmpty = Array.from(orderGroups.entries()).find(([, group]) => Number(group.count.textContent) > 0);
       activateOrderStatus(firstNonEmpty?.[0] || orderStatuses[0].value);
       $('ordersFooter').textContent = 'Showing up to 100 recent orders.';
@@ -763,5 +1022,17 @@ https://smmcaptain.xyz/track
   });
 
   $('refreshOrders').addEventListener('click', loadOrders);
+  orderSearchForm.addEventListener('submit', event => {
+    event.preventDefault();
+    searchOrders(orderSearchInput.value);
+  });
+  $('clearOrderSearch').addEventListener('click', () => loadOrders());
+  window.setInterval(() => {
+    document.querySelectorAll('.order-status-group-list .order-card').forEach(card => {
+      const order = card._smmOrder;
+      if (order) renderOrderTimer(card, order);
+    });
+    refreshBudgetSummary().catch(error => console.error('Could not refresh the ad budget summary.', error));
+  }, 30000);
   loadOrders();
 })();

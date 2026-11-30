@@ -60,7 +60,7 @@ Filter: `event` equals `processing_started`.
 
 ### Expiry reminder
 
-Filter: `event` equals `expiry_reminder`. Every order receives its reminder six hours before completion. The payload's `message` already contains the target video link when the order has one.
+Filter: `event` equals `expiry_reminder`. One-day orders receive the reminder six hours before completion; orders longer than one day receive it 24 hours before completion. The payload's `message` includes the matching time window and the target video link when the order has one.
 
 ```json
 {
@@ -95,7 +95,7 @@ The cancellation reason is also included in `cancellation_reason` for reference.
 
 ### Admin order update
 
-The admin order editor and the Partial status message box both queue their custom text using the `admin_order_update` event. Add a route with the filter `event = admin_order_update`, then send this payload to Green API:
+The admin order editor, scheduled custom messages, and Partial status message box use the `admin_order_update` event. Add a route with the filter `event = admin_order_update`, then send this payload to Green API:
 
 ```json
 {
